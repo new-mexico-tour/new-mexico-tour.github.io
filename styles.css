@@ -1318,10 +1318,19 @@ a {
   cursor: pointer;
 }
 
+.tpop-btn-primary,
+.leaflet-container a.tpop-btn,
+.leaflet-container a.tpop-btn:hover,
+.leaflet-container a.tpop-btn:visited,
+.leaflet-container a.tpop-btn-primary,
+.leaflet-container a.tpop-btn-primary:hover,
+.leaflet-container a.tpop-btn-primary:visited {
+  color: #ffffff;
+}
+
 .tpop-btn-primary {
   background: var(--tesla-blue);
   border-color: var(--tesla-blue);
-  color: #ffffff;
 }
 
 .leaflet-control-zoom {
