@@ -1230,3 +1230,116 @@ export function renderDetourModal(
     });
   });
 }
+
+// --- 7. Ski Santa Fe Day Guide & 1-Tap Copy for Tesla Grok ---
+export function buildGrokTripBrief({ tripState, isOwner = false, ownerProfile = null } = {}) {
+  const title = isOwner && ownerProfile?.title ? ownerProfile.title : "New Mexico Winter EV Road Trip";
+  const lines = [
+    `=== ${title} — Context for Tesla Grok ===`,
+    `Vehicle: Model X / Long-Range AWD EV (95 kWh usable, 20" wheels). Hold 68–70 mph in winter/headwinds.`,
+    `Battery-Protection Charging Rules:`,
+    `• 95–100% ONLY (depart immediately / Scheduled Departure): Austin start, Dallas/Bedford Thu 6:00 AM, and Alamogordo Pre-Cloudcroft Pass (146 mi over 8,676 ft).`,
+    `• 85–90%: Childress (V2 unpaired stall), Santa Rosa (+2,600 ft climb), Santa Fe Thu arrival (warm), Santa Fe Fri evening (warm, Sentry OFF), Socorro (133 mi desert), Carlsbad Sun AM.`,
+    `• Cap at 80%: Waco, Decatur (skip if >50%), Wichita Falls, Amarillo, Tucumcari (65–80% splash), Alamogordo Pre-Dunes, Pecos, Fort Stockton, Ozona, Junction (optional), Fredericksburg (65–80% home).`,
+    ``,
+    `=== Ski Santa Fe Day Plan (Friday, Dec 25 — Christmas Day) ===`,
+    `• OPEN Christmas Day: Chairlifts 9:00 AM–4:00 PM (offices 8:00 AM–4:30 PM).`,
+    `• CRITICAL — NO LOCAL CLOTHING RENTALS: Neither Ski Santa Fe nor Santa Fe ski shops (Bluebird, Alpine Sports) rent jackets, snow pants, bibs, jumpsuits, gloves, or goggles. Retail stores close Dec 25 — buy outerwear beforehand.`,
+    `• Timing: 21 mi (~40 min, +3,350 ft climb up NM-475). Leave by 7:15–7:30 AM if renting or taking lessons (arrive 1.5–2 hr before lesson start). Turn Sentry OFF in ski lot; expect limited cold-soaked regen descending.`,
+    `• Holiday Lift Tickets (Dec 23–31): Adult $132 Full / $99 Half (AM 9:00–12:30, PM 12:30–4:00) · Child (6–12) ~$76 · Ages 0–5 ~$22 · Beginner-Only $52 · +$5 one-time RFID fee.`,
+    `• Slopeside Rentals (excl. tax): Standard Skis or Snowboard + Boots $41 (Youth <=12 ~$41) · High-Performance $75 · Helmet $21 (incl. w/ First-Timer packages & kids <12 subj. to avail.). Ages <=17 need parent/guardian waiver.`,
+    `• Off-Mountain Shops (call for Dec 24/25 hours):`,
+    `  - Bluebird Mountain Sports (ex-Ski Tech): 905 S. Saint Francis Dr, Santa Fe · (505) 983-5512 · 10% online discount, kids ~$26.10, juniors ~$30.60, helmets separate, regular 7:30 AM–6:00 PM.`,
+    `  - Alpine Sports: 541 W Cordova Rd, Santa Fe (rentals + winter outerwear retail).`,
+    `• First-Timer Lesson Packages: Adult (12+) ~$305–$317+ · Chipmunk Corner All-Day (5–11, 9:30–3:30 w/ supervised lunch) ~$307 w/ rentals ($297 w/o) · Little Chips AM Half-Day (Age 4, 9:30–12:30) $242 w/ rentals ($232 w/o).`,
+    `• Booking URLs: https://www.skisantafe.com | https://skisantafe.axess.shop/`,
+    `• Santa Fe Warm Charging: Rudy's BBQ 325 kW (6581 Cerrillos Rd) — charge 85–90% Thu arrival & 90% Fri evening right after skiing while warm (Sentry OFF overnight → depart Sat ~85% downhill to Socorro).`,
+  ];
+
+  if (isOwner && tripState && typeof tripState === "object") {
+    const customs = Array.isArray(tripState.customStops) ? tripState.customStops : [];
+    const sfVault = tripState.vault?.santaFeHotel ? String(tripState.vault.santaFeHotel).trim() : "";
+    if (customs.length || sfVault) {
+      lines.push(``, `=== My Saved Private Stops & Lodging (Owner Only) ===`);
+      if (sfVault) lines.push(`• Santa Fe Hotel: ${sfVault}`);
+      for (const s of customs) {
+        const parts = [s.name];
+        if (s.address) parts.push(s.address);
+        if (s.chargeFlag) parts.push(`[${s.chargeFlag}]`);
+        if (s.notes) parts.push(`— ${s.notes}`);
+        lines.push(`• ${parts.join(" · ")}`);
+      }
+    }
+  }
+
+  lines.push(
+    ``,
+    `=== Quick Voice Commands for Tesla Grok (Assistant Mode) ===`,
+    `• "Navigate to Ski Santa Fe, then add Rudy's BBQ Supercharger on Cerrillos Road."`,
+    `• "Read skisantafe.com snow report aloud."`,
+    `• "Remind me what percent to charge at the next Supercharger from my trip plan above."`
+  );
+  return lines.join("\n");
+}
+
+export function renderSkiGuideModal(bodyEl, { onCopyForGrok, isOwner = false } = {}) {
+  if (!bodyEl) return;
+  bodyEl.innerHTML = `
+    <div class="ski-guide-wrap">
+      <div class="ski-alert-box">
+        <strong>⚠️ Christmas Day (Dec 25) &amp; Clothing Warning</strong>
+        <p><strong>Ski Santa Fe IS OPEN Dec 25</strong> (lifts <strong>9:00 AM–4:00 PM</strong>, offices 8:00 AM–4:30 PM). However, <strong>NO local shop in Santa Fe rents ski jackets, snow pants, bibs, jumpsuits, gloves, or goggles</strong> — and retail stores close on Dec 25. Buy outerwear &amp; base layers before arriving. Leave lodging by <strong>7:15–7:30 AM</strong> (21 mi / ~40 min up NM-475; arrive 1.5–2 hr before lessons).</p>
+      </div>
+
+      <div class="ski-sec">
+        <h4>Lift Tickets · Holiday Rates (Dec 23–31)</h4>
+        <div class="ski-grid">
+          <div class="ski-tile"><span>ADULT (24–61)</span><strong>$132</strong><small>$99 Half Day (9:00–12:30 / 12:30–4:00)</small></div>
+          <div class="ski-tile"><span>CHILD (6–12)</span><strong>~$76</strong><small>Holiday full day</small></div>
+          <div class="ski-tile"><span>AGES 0–5</span><strong>~$22</strong><small>Everyday ticket</small></div>
+          <div class="ski-tile"><span>BEGINNER ONLY</span><strong>$52</strong><small>Pine Flats &amp; Easy Street · +$5 RFID</small></div>
+        </div>
+      </div>
+
+      <div class="ski-sec">
+        <h4>Ski &amp; Snowboard Kit Rentals</h4>
+        <div class="ski-grid ski-grid-2">
+          <div class="ski-tile">
+            <span>SLOPESIDE · SKI SANTA FE (EXCL. TAX)</span>
+            <strong>$41 Standard · $75 High-Perf</strong>
+            <small>Skis or Snowboard + Boots (Youth &le;12 ~$41) · Helmet <strong>$21</strong> (incl. w/ First-Timer packages &amp; kids &lt;12 subj. to avail.). Waiver requires parent/guardian for ages &le;17.</small>
+          </div>
+          <div class="ski-tile">
+            <span>OFF-MOUNTAIN · SANTA FE SHOPS</span>
+            <strong>Bluebird &amp; Alpine Sports</strong>
+            <small><strong>Bluebird Mountain Sports</strong> (ex-Ski Tech): 905 S. Saint Francis Dr · (505) 983-5512 · 10% off online, kids ~$26.10, juniors ~$30.60, helmets separate (call for Dec 24/25 hours).<br/><strong>Alpine Sports:</strong> 541 W Cordova Rd (rentals + outerwear retail).</small>
+          </div>
+        </div>
+      </div>
+
+      <div class="ski-sec">
+        <h4>First-Timer Lesson Packages (Book ASAP)</h4>
+        <div class="ski-grid ski-grid-3">
+          <div class="ski-tile"><span>ADULT (12+)</span><strong>~$305–$317+</strong><small>Lesson + lift + gear + helmet</small></div>
+          <div class="ski-tile"><span>CHIPMUNK (5–11)</span><strong>~$307</strong><small>All-day 9:30–3:30 w/ lunch ($297 w/o rentals)</small></div>
+          <div class="ski-tile"><span>LITTLE CHIPS (AGE 4)</span><strong>$242</strong><small>AM half-day 9:30–12:30 ($232 w/o rentals)</small></div>
+        </div>
+      </div>
+
+      <div class="ski-grok-box">
+        <strong>🤖 Share With Tesla In-Drive Grok</strong>
+        <p>Tesla Grok cannot read behind your private login. Tap <strong>Copy for Grok</strong>, paste it into the <strong>Grok phone app</strong> signed into the same xAI account as your car${isOwner ? " (includes your saved stops & hotel)" : ""}, and ask Grok hands-free while driving! In <strong>Assistant</strong> mode you can also say: <em>&ldquo;Navigate to Ski Santa Fe, then add Rudy&rsquo;s BBQ Supercharger.&rdquo;</em></p>
+      </div>
+
+      <div class="ski-actions">
+        <button type="button" class="act-btn ski-grok-btn" id="modalCopyGrokBtn">🤖 Copy for Grok</button>
+        <a class="act-btn act-btn-primary ski-book-link" href="https://skisantafe.axess.shop/" target="_blank" rel="noopener noreferrer">Book Tickets &amp; Rentals ↗</a>
+        <a class="act-btn" href="https://www.skisantafe.com" target="_blank" rel="noopener noreferrer">SkiSantaFe.com ↗</a>
+      </div>
+    </div>
+  `;
+
+  bodyEl.querySelector("#modalCopyGrokBtn")?.addEventListener("click", () => {
+    if (typeof onCopyForGrok === "function") onCopyForGrok();
+  });
+}

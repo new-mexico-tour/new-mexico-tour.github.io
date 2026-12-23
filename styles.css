@@ -3074,3 +3074,171 @@ a {
 .wp-card.just-checked {
   animation: checkPop 0.52s cubic-bezier(0.22, 1, 0.36, 1);
 }
+
+/* --- Ski Day Guide Quick Bar & Modal --- */
+.ski-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.12), rgba(59, 130, 246, 0.1));
+  border: 1px solid rgba(34, 211, 238, 0.38);
+}
+
+.ski-quick-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ski-quick-text strong {
+  font-size: 0.84rem;
+  color: #f8fafc;
+}
+
+.ski-quick-text span {
+  font-size: 0.72rem;
+  color: #bae6fd;
+}
+
+.ski-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ski-grok-btn {
+  border-color: rgba(168, 85, 247, 0.55) !important;
+  background: rgba(168, 85, 247, 0.18) !important;
+  color: #f3e8ff !important;
+}
+
+.ski-grok-btn:hover {
+  background: rgba(168, 85, 247, 0.3) !important;
+}
+
+.ski-guide-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ski-alert-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fef3c7;
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
+.ski-alert-box > strong {
+  display: block;
+  margin-bottom: 4px;
+  color: #fde68a;
+  font-size: 0.84rem;
+}
+
+.ski-alert-box p {
+  margin: 0;
+}
+
+.ski-sec h4 {
+  margin: 0 0 7px;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #93c5fd;
+}
+
+.ski-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ski-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.ski-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 640px) {
+  .ski-grid,
+  .ski-grid-2,
+  .ski-grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.ski-tile {
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid var(--hairline-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ski-tile > span {
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.ski-tile > strong {
+  font-size: 0.94rem;
+  color: #f8fafc;
+}
+
+.ski-tile small {
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: #cbd5e1;
+}
+
+.ski-grok-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(168, 85, 247, 0.12);
+  border: 1px solid rgba(192, 132, 252, 0.45);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: #e9d5ff;
+}
+
+.ski-grok-box > strong {
+  display: block;
+  margin-bottom: 4px;
+  color: #f3e8ff;
+}
+
+.ski-grok-box p {
+  margin: 0;
+}
+
+.ski-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.ski-book-link {
+  color: #ffffff !important;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}

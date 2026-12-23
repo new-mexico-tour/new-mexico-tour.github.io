@@ -52,6 +52,8 @@ import {
   renderBingoModal,
   renderWrappedModal,
   renderRoomQr,
+  renderSkiGuideModal,
+  buildGrokTripBrief,
 } from "./copilot.js";
 import { BINGO_ITEMS } from "./trip-data.js";
 import { launchConfetti } from "./confetti.js";
@@ -882,7 +884,21 @@ function renderRouteTab(tabId) {
   const tabCustom = (tripState.customStops || []).filter((s) => s.tabId === tabId);
   const renderedCustomIds = new Set();
 
-  return legs
+  const skiQuickBar =
+    tabId === "ski"
+      ? `<div class="ski-quick-bar">
+          <div class="ski-quick-text">
+            <strong>⛷️ Ski Santa Fe · Rentals, Pricing &amp; Gear</strong>
+            <span>Open Dec 25 · 9 AM–4 PM · No local clothing rentals</span>
+          </div>
+          <div class="ski-quick-actions">
+            <button type="button" class="act-btn act-btn-primary" data-open-ski-guide>Ski Guide</button>
+            <button type="button" class="act-btn ski-grok-btn" data-copy-grok-brief>🤖 Copy for Grok</button>
+          </div>
+        </div>`
+      : "";
+
+  return skiQuickBar + legs
     .map((leg, legIdx) => {
       const legWpIds = leg.waypoints.map((w) => w.id);
       const legCustomIds = tabCustom
@@ -1481,6 +1497,23 @@ function bindEvents() {
     if (copyBtn) {
       const addr = copyBtn.getAttribute("data-copy-address");
       if (addr) copyText(addr, `Copied: ${addr}`);
+      return;
+    }
+
+    const copyGrokTripBrief = () => {
+      const brief = buildGrokTripBrief({ tripState, isOwner, ownerProfile });
+      copyText(brief, "Copied trip & ski brief for Tesla Grok — paste in Grok app!");
+    };
+
+    if (e.target.closest("[data-copy-grok-brief]")) {
+      copyGrokTripBrief();
+      return;
+    }
+
+    if (e.target.closest("[data-open-ski-guide]")) {
+      openFeatureModal("Ski Santa Fe · Guide, Rentals & Lessons", (body) =>
+        renderSkiGuideModal(body, { isOwner, onCopyForGrok: copyGrokTripBrief })
+      );
       return;
     }
 
