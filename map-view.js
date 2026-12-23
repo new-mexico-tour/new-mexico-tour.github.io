@@ -1,0 +1,833 @@
+// Interactive Leaflet map + Tesla-style SVG elevation HUD
+// Designed for 17" Tesla in-car browser & mobile viewports
+
+import {
+  ROUTE_LEGS,
+  CLOUDCROFT_PASS,
+  BORDER_AVOID_ZONES,
+  FALLBACK_ROUTE,
+  HOTEL_GROUPS,
+} from "./trip-data.js";
+
+const LEG_COLORS = {
+  outbound: "#3E6AE1", // Tesla Nav Blue
+  ski: "#22D3EE", // Ice Cyan
+  return: "#10B981", // Emerald
+};
+
+let map = null;
+let darkLayer = null;
+let satLayer = null;
+let satLabelsLayer = null;
+let activeBase = "dark";
+let showFallback = false;
+let showHotels = false;
+
+let routeGroup = null;
+let markerGroup = null;
+let avoidGroup = null;
+let fallbackGroup = null;
+let hotelGroup = null;
+let gpsMarker = null;
+
+let waypointMarkers = new Map();
+let hotelMarkers = new Map();
+let currentTab = "preflight";
+let currentChecks = {};
+let selectedId = null;
+let onSelectCallback = null;
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function getAllWaypoints() {
+  const list = [];
+  for (const [tabId, legs] of Object.entries(ROUTE_LEGS)) {
+    for (const leg of legs) {
+      for (const wp of leg.waypoints) {
+        if (typeof wp.lat === "number" && typeof wp.lng === "number") {
+          list.push({ ...wp, tabId, legId: leg.id });
+        }
+      }
+    }
+  }
+  return list;
+}
+
+function getTabRouteCoords(tabId) {
+  const legs = ROUTE_LEGS[tabId] || [];
+  const coords = [];
+  // Connect Sunday's green return line directly from Carlsbad hotel to Carlsbad Caverns
+  if (tabId === "return") {
+    coords.push([32.3905, -104.2292]);
+  }
+  for (const leg of legs) {
+    for (const wp of leg.waypoints) {
+      if (typeof wp.lat !== "number" || typeof wp.lng !== "number") continue;
+      // Keep Rio Grande Gorge Bridge on its own dashed optional north detour spur
+      if (wp.id === "wp-rio-grande-gorge" || wp.id === "wp-canyon-road") continue;
+      // Insert Cloudcroft Summit between Alamogordo pre-Cloudcroft and Carlsbad
+      if (wp.id === "wp-carlsbad-arrive") {
+        coords.push([CLOUDCROFT_PASS.lat, CLOUDCROFT_PASS.lng]);
+      }
+      coords.push([wp.lat, wp.lng]);
+    }
+  }
+  return coords;
+}
+
+function getElevationSeries(tabId) {
+  const points = [];
+  const tabIds =
+    tabId === "preflight" || tabId === "hotels"
+      ? ["outbound", "ski", "return"]
+      : [tabId];
+
+  // Include Carlsbad overnight origin on Return tab elevation chart
+  if (tabId === "return") {
+    points.push({
+      id: "wp-carlsbad-arrive",
+      name: "Carlsbad",
+      elevFt: 3110,
+      kind: "overnight",
+      tabId: "return",
+    });
+  }
+
+  for (const tId of tabIds) {
+    const legs = ROUTE_LEGS[tId] || [];
+    for (const leg of legs) {
+      for (const wp of leg.waypoints) {
+        if (typeof wp.elevFt !== "number") continue;
+        // Skip optional side-detour waypoints from the main elevation profile
+        if (wp.id === "wp-rio-grande-gorge" || wp.id === "wp-canyon-road") continue;
+        // Skip duplicate stacked point on Alamogordo out unless keeping clean spacing
+        if (wp.id === "wp-carlsbad-arrive") {
+          points.push({
+            id: CLOUDCROFT_PASS.id,
+            name: "Cloudcroft",
+            elevFt: CLOUDCROFT_PASS.elevFt,
+            isPass: true,
+            tabId: tId,
+          });
+        }
+        if (wp.id === "wp-depart-dallas" && tabIds.length > 1) continue;
+        if (wp.id === "wp-sat-depart" && tabIds.length > 1) continue;
+        if (wp.id === "wp-fri-evening" && tabIds.length > 1) continue;
+        points.push({
+          id: wp.id,
+          name: wp.name
+            .replace(" Supercharger", "")
+            .replace(" (Best Western)", "")
+            .replace(" (Lowe's Market)", "")
+            .replace(" (Phillips 66)", "")
+            .replace(" (QuikTrip)", "")
+            .replace(" (Toot'n Totum)", "")
+            .replace(" (TA Travel Center)", "")
+            .replace(" (Flying J)", "")
+            .replace(" (Chevron)", "")
+            .replace(" (The Market)", "")
+            .replace(" (14th St V3)", "")
+            .replace(" (Rudy's BBQ)", "")
+            .replace(" National Park", "")
+            .replace(" (NM-475 Climb)", "")
+            .replace(" (US-380)", "")
+            .replace(" (Fairfield Inn 325 kW)", "")
+            .replace(" (Home)", ""),
+          elevFt: wp.elevFt,
+          kind: wp.kind,
+          tabId: tId,
+        });
+      }
+    }
+  }
+  return points;
+}
+
+function createWaypointIcon(wp, isDone, isSelected) {
+  const L = window.L;
+  let cls = "tpin";
+  let html = "";
+
+  if (isSelected) cls += " is-selected";
+  if (isDone) cls += " is-done";
+
+  if (wp.kind === "supercharger") {
+    cls += " tpin-sc";
+    if (wp.badgeType === "mandatory" && !isDone) cls += " is-mandatory";
+    const label = isDone ? "✓" : wp.kw ? `${wp.kw}` : "SC";
+    html = `<span class="tpin-bolt">${isDone ? "" : "⚡"}</span><span class="tpin-lbl">${esc(label)}</span>`;
+  } else if (wp.kind === "park") {
+    cls += " tpin-park";
+    const icon = wp.id.includes("ski") ? "⛷" : wp.id.includes("caverns") ? "🕳" : "▲";
+    html = `<span class="tpin-lbl">${icon}</span>`;
+  } else if (wp.kind === "scenic") {
+    cls += " tpin-scenic";
+    html = `<span class="tpin-lbl">◆</span>`;
+  } else if (wp.kind === "overnight") {
+    cls += " tpin-overnight";
+    html = `<span class="tpin-lbl">${isDone ? "✓" : "☾"}</span>`;
+  } else {
+    cls += " tpin-endpoint";
+    html = `<span class="tpin-lbl">${wp.kind === "finish" ? "⚑" : "●"}</span>`;
+  }
+
+  return L.divIcon({
+    className: "tesla-div-icon",
+    html: `<div class="${cls}">${html}</div>`,
+    iconSize: wp.kind === "supercharger" ? [56, 26] : [30, 30],
+    iconAnchor: wp.kind === "supercharger" ? [28, 13] : [15, 15],
+    popupAnchor: [0, -14],
+  });
+}
+
+function createHotelIcon(hotel, isSelected) {
+  const L = window.L;
+  const cls = `tpin tpin-hotel${hotel.recommended ? " is-rec" : ""}${isSelected ? " is-selected" : ""}`;
+  return L.divIcon({
+    className: "tesla-div-icon",
+    html: `<div class="${cls}"><span class="tpin-lbl">H⚡</span></div>`,
+    iconSize: [38, 26],
+    iconAnchor: [19, 13],
+    popupAnchor: [0, -14],
+  });
+}
+
+function buildDistStrip(item) {
+  const fromTxt =
+    typeof item.fromMi === "number"
+      ? `<div class="tpop-dist-cell"><span class="tpop-dist-k">FROM</span><strong>← ${item.fromMi} mi</strong>${item.fromLabel ? `<small>${esc(item.fromLabel)}</small>` : ""}</div>`
+      : `<div class="tpop-dist-cell"><span class="tpop-dist-k">START</span><strong>0 mi</strong></div>`;
+  const toTxt =
+    typeof item.toMi === "number"
+      ? `<div class="tpop-dist-cell tpop-dist-r"><span class="tpop-dist-k">TO NEXT</span><strong>${item.toMi} mi →</strong>${item.toLabel ? `<small>${esc(item.toLabel)}</small>` : ""}</div>`
+      : `<div class="tpop-dist-cell tpop-dist-r"><span class="tpop-dist-k">END</span><strong>${typeof item.cumMi === "number" ? `${item.cumMi} mi` : "Finish"}</strong></div>`;
+  const showSkip =
+    typeof item.fromMi === "number" &&
+    typeof item.toMi === "number" &&
+    (item.kind === "supercharger" || item.kind === "scenic");
+  const skipMi = showSkip
+    ? typeof item.skipMi === "number"
+      ? item.skipMi
+      : item.fromMi + item.toMi
+    : null;
+  const skipCls =
+    skipMi === null
+      ? ""
+      : skipMi <= 135
+      ? "skip-ok"
+      : skipMi <= 155
+      ? "skip-tight"
+      : "skip-no";
+  const midTxt =
+    skipMi !== null
+      ? `<div class="tpop-dist-cell tpop-dist-mid ${skipCls}"><span class="tpop-dist-k">IF SKIP</span><strong>${skipMi} mi</strong></div>`
+      : "";
+  return `<div class="tpop-dist">${fromTxt}${midTxt}${toTxt}</div>`;
+}
+
+function buildWaypointPopup(wp) {
+  const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+    wp.mapQuery || wp.address || wp.name
+  )}`;
+  const targetBadge = wp.targetSoc
+    ? `<span class="tpop-pill tpop-soc">Target ${esc(wp.targetSoc)}</span>`
+    : "";
+  const elevBadge =
+    typeof wp.elevFt === "number"
+      ? `<span class="tpop-pill">${wp.elevFt.toLocaleString()} ft</span>`
+      : "";
+  return `
+    <div class="tpop">
+      <div class="tpop-title">${esc(wp.name)}</div>
+      <div class="tpop-pills">
+        <span class="tpop-pill tpop-power">${esc(wp.power)}</span>
+        ${targetBadge}
+        ${elevBadge}
+      </div>
+      ${buildDistStrip(wp)}
+      ${wp.address ? `<div class="tpop-addr">${esc(wp.address)}</div>` : ""}
+      <div class="tpop-notes">${esc(wp.notes)}</div>
+      <div class="tpop-actions">
+        ${
+          wp.address
+            ? `<button type="button" class="tpop-btn" data-copy-address="${esc(wp.address)}">Copy Addr</button>`
+            : ""
+        }
+        <a class="tpop-btn tpop-btn-primary" href="${mapsUrl}" target="_blank" rel="noopener noreferrer">Maps ↗</a>
+      </div>
+    </div>
+  `;
+}
+
+function buildHotelPopup(hotel) {
+  const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+    hotel.mapQuery || hotel.address || hotel.name
+  )}`;
+  return `
+    <div class="tpop">
+      <div class="tpop-title">${esc(hotel.name)}</div>
+      <div class="tpop-pills">
+        <span class="tpop-pill tpop-soc">${esc(hotel.rate)}</span>
+        ${hotel.recommended ? `<span class="tpop-pill tpop-rec">Top Pick</span>` : ""}
+      </div>
+      <div class="tpop-ev">${esc(hotel.evBadge)}</div>
+      <div class="tpop-addr">${esc(hotel.address)}</div>
+      <div class="tpop-notes">${esc(hotel.notes)}</div>
+      <div class="tpop-actions">
+        <button type="button" class="tpop-btn" data-copy-address="${esc(hotel.address)}">Copy Addr</button>
+        <a class="tpop-btn tpop-btn-primary" href="${mapsUrl}" target="_blank" rel="noopener noreferrer">Maps ↗</a>
+      </div>
+    </div>
+  `;
+}
+
+function renderRoutesAndMarkers() {
+  if (!map || !window.L) return;
+  const L = window.L;
+  routeGroup.clearLayers();
+  markerGroup.clearLayers();
+  avoidGroup.clearLayers();
+  fallbackGroup.clearLayers();
+  hotelGroup.clearLayers();
+  waypointMarkers.clear();
+  hotelMarkers.clear();
+
+  const isLoopView = currentTab === "preflight" || currentTab === "hotels";
+
+  // Draw route polylines
+  for (const tabId of ["outbound", "ski", "return"]) {
+    const coords = getTabRouteCoords(tabId);
+    if (coords.length < 2) continue;
+    const isActive = isLoopView || currentTab === tabId;
+    const color = LEG_COLORS[tabId];
+
+    // Subtle outer glow for active leg
+    if (isActive) {
+      L.polyline(coords, {
+        color,
+        weight: 10,
+        opacity: 0.18,
+        lineCap: "round",
+        lineJoin: "round",
+        interactive: false,
+      }).addTo(routeGroup);
+    }
+
+    L.polyline(coords, {
+      color,
+      weight: isActive ? 4 : 2.5,
+      opacity: isActive ? 0.96 : 0.3,
+      dashArray: isActive ? null : "6 8",
+      lineCap: "round",
+      lineJoin: "round",
+    }).addTo(routeGroup);
+  }
+
+  // Optional Rio Grande Gorge Bridge north detour spur (Santa Fe -> Taos SC -> Bridge)
+  if (isLoopView || currentTab === "ski") {
+    L.polyline(
+      [
+        [35.6226, -106.0345], // Santa Fe
+        [36.4072, -105.5731], // Taos Supercharger area
+        [36.4761, -105.7327], // Rio Grande Gorge Bridge
+      ],
+      {
+        color: "#a855f7",
+        weight: 3,
+        opacity: 0.85,
+        dashArray: "6 8",
+        lineCap: "round",
+        interactive: false,
+      }
+    ).addTo(routeGroup);
+  }
+
+  // Cloudcroft Summit marker (always subtle on Ski/Dunes or loop)
+  if (isLoopView || currentTab === "ski") {
+    L.marker([CLOUDCROFT_PASS.lat, CLOUDCROFT_PASS.lng], {
+      icon: L.divIcon({
+        className: "tesla-div-icon",
+        html: `<div class="tpin tpin-pass">▲ 8,676 ft</div>`,
+        iconSize: [74, 22],
+        iconAnchor: [-6, 11],
+      }),
+    })
+      .bindPopup(
+        `<div class="tpop">
+          <div class="tpop-title">Cloudcroft Summit (US-82 E)</div>
+          <div class="tpop-pills"><span class="tpop-pill tpop-soc">8,676 ft Pass</span></div>
+          <div class="tpop-notes">Steep +4,665 ft climb in 18 mi east of Alamogordo, then −5,500 ft descent toward Carlsbad. Leave Alamogordo at 95–100% SoC, or toggle I-10 Fallback if icy.</div>
+        </div>`
+      )
+      .addTo(markerGroup);
+  }
+
+  // Waypoint markers (deduplicate overlapping Alamogordo/Santa Fe/Austin coords slightly for display priority)
+  const seenCoords = new Set();
+  const wps = getAllWaypoints();
+  // Prioritize active tab waypoints first so they sit on top
+  wps.sort((a, b) => {
+    const aActive = a.tabId === currentTab ? 0 : 1;
+    const bActive = b.tabId === currentTab ? 0 : 1;
+    return aActive - bActive;
+  });
+
+  for (const wp of wps) {
+    // On inactive tabs, skip exact duplicates
+    const coordKey = `${wp.lat.toFixed(3)},${wp.lng.toFixed(3)}`;
+    if (seenCoords.has(coordKey) && wp.id !== selectedId) {
+      // Still allow marker map lookup to point to the rendered marker
+      const existing = [...waypointMarkers.values()].find((m) => m._wpCoordKey === coordKey);
+      if (existing) waypointMarkers.set(wp.id, existing);
+      continue;
+    }
+    seenCoords.add(coordKey);
+
+    const isDone = Boolean(currentChecks[wp.id]);
+    const isSel = wp.id === selectedId;
+    const isActiveTab = isLoopView || wp.tabId === currentTab;
+
+    const marker = L.marker([wp.lat, wp.lng], {
+      icon: createWaypointIcon(wp, isDone, isSel),
+      opacity: isActiveTab || isSel ? 1 : 0.45,
+      zIndexOffset: isSel ? 900 : wp.tabId === currentTab ? 300 : 0,
+    });
+    marker._wpCoordKey = coordKey;
+    marker.bindPopup(buildWaypointPopup(wp), { maxWidth: 290, className: "tesla-popup" });
+    marker.on("click", () => {
+      selectedId = wp.id;
+      if (onSelectCallback) onSelectCallback({ type: "waypoint", id: wp.id, tabId: wp.tabId });
+    });
+    marker.addTo(markerGroup);
+    waypointMarkers.set(wp.id, marker);
+  }
+
+  // Always-visible Mexico border / US-54 S avoid warning overlay (southern NM / full loop)
+  if (isLoopView || currentTab === "ski" || currentTab === "return") {
+    L.polyline(BORDER_AVOID_ZONES.polyline, {
+      color: "#ef4444",
+      weight: 3,
+      opacity: 0.72,
+      dashArray: "6 8",
+      lineCap: "round",
+      interactive: false,
+    }).addTo(avoidGroup);
+
+    for (const m of BORDER_AVOID_ZONES.markers) {
+      L.marker([m.lat, m.lng], {
+        icon: L.divIcon({
+          className: "tesla-div-icon",
+          html: `<div class="tpin tpin-avoid">${esc(m.shortLabel)}</div>`,
+          iconSize: [130, 24],
+          iconAnchor: [65, 12],
+        }),
+        zIndexOffset: 650,
+      })
+        .bindPopup(
+          `<div class="tpop">
+            <div class="tpop-title">${esc(m.name)}</div>
+            <div class="tpop-pills">
+              <span class="tpop-pill tpop-power">Avoid Road</span>
+              <span class="tpop-pill">Border Proximity</span>
+            </div>
+            <div class="tpop-notes">${esc(m.notes)}</div>
+          </div>`,
+          { maxWidth: 280, className: "tesla-popup" }
+        )
+        .addTo(avoidGroup);
+    }
+  }
+
+  // Optional I-10 Weather Fallback route
+  if (showFallback) {
+    const fbCoords = FALLBACK_ROUTE.stops.map((s) => [s.lat, s.lng]);
+    L.polyline(fbCoords, {
+      color: "#F59E0B",
+      weight: 4,
+      opacity: 0.9,
+      dashArray: "8 8",
+      lineCap: "round",
+    }).addTo(fallbackGroup);
+
+    for (const stop of FALLBACK_ROUTE.stops) {
+      if (stop.id === "fb-alamogordo" || stop.id === "fb-fort-stockton") continue;
+      L.marker([stop.lat, stop.lng], {
+        icon: L.divIcon({
+          className: "tesla-div-icon",
+          html: `<div class="tpin tpin-fallback">⚡ ${esc(stop.power.split(" ")[0])}</div>`,
+          iconSize: [56, 24],
+          iconAnchor: [28, 12],
+        }),
+      })
+        .bindPopup(
+          `<div class="tpop">
+            <div class="tpop-title">${esc(stop.name)}</div>
+            <div class="tpop-pills">
+              <span class="tpop-pill tpop-power">${esc(stop.power)}</span>
+              <span class="tpop-pill">I-10 Fallback</span>
+            </div>
+            ${buildDistStrip({ ...stop, kind: "supercharger" })}
+            <div class="tpop-addr">${esc(stop.address)}</div>
+            <div class="tpop-notes">Flat winter bypass avoiding Cloudcroft Pass (US-82).</div>
+            <div class="tpop-actions">
+              <button type="button" class="tpop-btn" data-copy-address="${esc(stop.address)}">Copy Addr</button>
+              <a class="tpop-btn tpop-btn-primary" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(stop.address)}" target="_blank" rel="noopener noreferrer">Maps ↗</a>
+            </div>
+          </div>`,
+          { maxWidth: 290, className: "tesla-popup" }
+        )
+        .addTo(fallbackGroup);
+    }
+  }
+
+  // Hotels layer (auto-visible on Hotels tab or when toggled on)
+  if (showHotels || currentTab === "hotels") {
+    for (const group of HOTEL_GROUPS) {
+      for (const hotel of group.hotels) {
+        const isSel = hotel.id === selectedId;
+        const m = L.marker([hotel.lat, hotel.lng], {
+          icon: createHotelIcon(hotel, isSel),
+          zIndexOffset: isSel ? 950 : hotel.recommended ? 450 : 200,
+        });
+        m.bindPopup(buildHotelPopup(hotel), { maxWidth: 295, className: "tesla-popup" });
+        m.on("click", () => {
+          selectedId = hotel.id;
+          if (onSelectCallback) onSelectCallback({ type: "hotel", id: hotel.id });
+        });
+        m.addTo(hotelGroup);
+        hotelMarkers.set(hotel.id, m);
+      }
+    }
+  }
+
+  renderElevationProfile();
+}
+
+function renderElevationProfile() {
+  const host = document.getElementById("elevationHud");
+  if (!host) return;
+  const pts = getElevationSeries(currentTab);
+  if (pts.length < 2) {
+    host.innerHTML = "";
+    return;
+  }
+
+  const maxElev = Math.max(...pts.map((p) => p.elevFt), 10500);
+  const minElev = 0;
+  const peakPt = pts.reduce((a, b) => (b.elevFt > a.elevFt ? b : a), pts[0]);
+  const w = 520;
+  const h = 68;
+  const padX = 14;
+  const padY = 12;
+  const chartW = w - padX * 2;
+  const chartH = h - padY * 2;
+
+  const xy = pts.map((p, i) => {
+    const x = padX + (i / (pts.length - 1)) * chartW;
+    const y = padY + chartH - ((p.elevFt - minElev) / (maxElev - minElev)) * chartH;
+    return { x, y, ...p };
+  });
+
+  const linePath = xy
+    .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+    .join(" ");
+  const areaPath = `${linePath} L${xy[xy.length - 1].x.toFixed(1)},${(h - 4).toFixed(1)} L${xy[0].x.toFixed(1)},${(h - 4).toFixed(1)} Z`;
+
+  const accent =
+    currentTab === "outbound"
+      ? "#3E6AE1"
+      : currentTab === "ski"
+      ? "#22D3EE"
+      : currentTab === "return"
+      ? "#10B981"
+      : "#3E6AE1";
+
+  const dots = xy
+    .map((p) => {
+      const isPeak = p.elevFt === peakPt.elevFt;
+      const r = isPeak ? 4.5 : p.id === selectedId ? 4.5 : 2.6;
+      const fill = isPeak ? "#E82127" : p.isPass ? "#F59E0B" : "#f8fafc";
+      return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#0a0c10" stroke-width="1.2" data-elev-id="${esc(p.id)}" style="cursor:pointer;"><title>${esc(p.name)} · ${p.elevFt.toLocaleString()} ft</title></circle>`;
+    })
+    .join("");
+
+  const label =
+    currentTab === "preflight" || currentTab === "hotels"
+      ? "Full Loop Elevation"
+      : currentTab === "outbound"
+      ? "Outbound Elevation"
+      : currentTab === "ski"
+      ? "Ski & Dunes Elevation"
+      : "Return Elevation";
+
+  host.innerHTML = `
+    <div class="elev-header">
+      <span class="elev-title">${esc(label)}</span>
+      <span class="elev-peak">Peak: <strong>${esc(peakPt.name)}</strong> · ${peakPt.elevFt.toLocaleString()} ft</span>
+    </div>
+    <svg class="elev-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Route elevation profile">
+      <defs>
+        <linearGradient id="elevFillGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${accent}" stop-opacity="0.45" />
+          <stop offset="100%" stop-color="${accent}" stop-opacity="0.03" />
+        </linearGradient>
+      </defs>
+      <path d="${areaPath}" fill="url(#elevFillGrad)" />
+      <path d="${linePath}" fill="none" stroke="${accent}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" />
+      ${dots}
+    </svg>
+  `;
+
+  host.querySelectorAll("[data-elev-id]").forEach((dot) => {
+    dot.addEventListener("click", () => {
+      const id = dot.getAttribute("data-elev-id");
+      if (id === CLOUDCROFT_PASS.id && map) {
+        map.setView([CLOUDCROFT_PASS.lat, CLOUDCROFT_PASS.lng], 10, { animate: true });
+      } else {
+        focusWaypoint(id);
+      }
+    });
+  });
+}
+
+export function initMap(containerId, { onSelect } = {}) {
+  const el = document.getElementById(containerId);
+  if (!el) return false;
+  if (!window.L) {
+    el.innerHTML = `<div class="map-offline-msg">Map unavailable offline — waypoint addresses and Google Maps links still work.</div>`;
+    renderElevationProfile();
+    return false;
+  }
+
+  onSelectCallback = onSelect || null;
+  const L = window.L;
+
+  map = L.map(containerId, {
+    center: [32.95, -102.2],
+    zoom: 6,
+    zoomControl: true,
+    attributionControl: true,
+  });
+
+  map.zoomControl.setPosition("topright");
+
+  darkLayer = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: "&copy; OpenStreetMap contributors",
+    maxZoom: 19,
+    className: "tesla-dark-tiles",
+  });
+
+  satLayer = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    {
+      attribution: "Tiles &copy; Esri",
+      maxZoom: 19,
+    }
+  );
+
+  satLabelsLayer = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+    {
+      maxZoom: 19,
+      opacity: 0.9,
+    }
+  );
+
+  darkLayer.addTo(map);
+  routeGroup = L.layerGroup().addTo(map);
+  avoidGroup = L.layerGroup().addTo(map);
+  fallbackGroup = L.layerGroup().addTo(map);
+  markerGroup = L.layerGroup().addTo(map);
+  hotelGroup = L.layerGroup().addTo(map);
+
+  renderRoutesAndMarkers();
+  fitFullLoop();
+  return true;
+}
+
+export function updateMapState(activeTab, checks, nextSelectedId = null) {
+  const tabChanged = activeTab !== currentTab;
+  currentTab = activeTab;
+  currentChecks = checks || {};
+  if (nextSelectedId !== null) selectedId = nextSelectedId;
+  renderRoutesAndMarkers();
+  if (tabChanged) {
+    fitActiveRoute();
+  }
+}
+
+export function fitFullLoop() {
+  if (!map || !window.L) return;
+  const pts = getAllWaypoints().map((w) => [w.lat, w.lng]);
+  if (showFallback) {
+    FALLBACK_ROUTE.stops.forEach((s) => pts.push([s.lat, s.lng]));
+  }
+  if (pts.length) {
+    map.fitBounds(window.L.latLngBounds(pts), { padding: [36, 36], maxZoom: 10 });
+  }
+}
+
+export function fitActiveRoute() {
+  if (!map || !window.L) return;
+  if (currentTab === "preflight") {
+    fitFullLoop();
+    return;
+  }
+  if (currentTab === "hotels") {
+    const pts = HOTEL_GROUPS.flatMap((g) => g.hotels.map((h) => [h.lat, h.lng]));
+    if (pts.length) {
+      map.fitBounds(window.L.latLngBounds(pts), { padding: [48, 48], maxZoom: 9 });
+    }
+    return;
+  }
+  const pts = getTabRouteCoords(currentTab);
+  if (pts.length) {
+    map.fitBounds(window.L.latLngBounds(pts), { padding: [44, 44], maxZoom: 11 });
+  }
+}
+
+export function focusWaypoint(wpId) {
+  if (!map) return;
+  selectedId = wpId;
+  const wp = getAllWaypoints().find((w) => w.id === wpId);
+  if (!wp) return;
+  renderRoutesAndMarkers();
+  map.setView([wp.lat, wp.lng], Math.max(map.getZoom(), 9), { animate: true });
+  const marker = waypointMarkers.get(wpId);
+  if (marker) {
+    setTimeout(() => marker.openPopup(), 220);
+  }
+}
+
+export function focusHotel(hotelId) {
+  if (!map) return;
+  selectedId = hotelId;
+  showHotels = true;
+  let found = null;
+  for (const g of HOTEL_GROUPS) {
+    const h = g.hotels.find((x) => x.id === hotelId);
+    if (h) found = h;
+  }
+  if (!found) return;
+  renderRoutesAndMarkers();
+  map.setView([found.lat, found.lng], 12, { animate: true });
+  const marker = hotelMarkers.get(hotelId);
+  if (marker) {
+    setTimeout(() => marker.openPopup(), 220);
+  }
+}
+
+export function setBaseLayer(mode) {
+  if (!map) return activeBase;
+  activeBase = mode === "sat" ? "sat" : "dark";
+  if (activeBase === "sat") {
+    if (map.hasLayer(darkLayer)) map.removeLayer(darkLayer);
+    if (!map.hasLayer(satLayer)) satLayer.addTo(map);
+    if (!map.hasLayer(satLabelsLayer)) satLabelsLayer.addTo(map);
+  } else {
+    if (map.hasLayer(satLayer)) map.removeLayer(satLayer);
+    if (map.hasLayer(satLabelsLayer)) map.removeLayer(satLabelsLayer);
+    if (!map.hasLayer(darkLayer)) darkLayer.addTo(map);
+  }
+  return activeBase;
+}
+
+export function toggleFallback() {
+  showFallback = !showFallback;
+  renderRoutesAndMarkers();
+  if (showFallback && map && window.L) {
+    const pts = FALLBACK_ROUTE.stops.map((s) => [s.lat, s.lng]);
+    map.fitBounds(window.L.latLngBounds(pts), { padding: [50, 50], maxZoom: 9 });
+  }
+  return showFallback;
+}
+
+export function toggleHotels() {
+  showHotels = !showHotels;
+  renderRoutesAndMarkers();
+  return showHotels;
+}
+
+export function updateCarPosition(lat, lng, info = {}) {
+  if (!map || !window.L || typeof lat !== "number" || typeof lng !== "number") return;
+  const popupHtml = `
+    <div class="tpop">
+      <div class="tpop-title">${esc(info.source || "Live Vehicle")}</div>
+      <div class="tpop-pills">
+        ${typeof info.soc === "number" ? `<span class="tpop-pill tpop-soc">${info.soc}% SoC</span>` : ""}
+        ${info.chargerPower > 0 ? `<span class="tpop-pill tpop-power">⚡ ${info.chargerPower} kW</span>` : ""}
+        ${info.state ? `<span class="tpop-pill">${esc(info.state)}</span>` : ""}
+      </div>
+      <div class="tpop-notes">${lat.toFixed(4)}, ${lng.toFixed(4)}${typeof info.outsideTempF === "number" ? ` · ${info.outsideTempF}°F` : ""}</div>
+    </div>
+  `;
+  if (!gpsMarker) {
+    gpsMarker = window.L.marker([lat, lng], {
+      icon: window.L.divIcon({
+        className: "tesla-div-icon",
+        html: `<div class="tpin-gps"><span class="tpin-gps-pulse"></span><span class="tpin-gps-dot"></span></div>`,
+        iconSize: [24, 24],
+        iconAnchor: [12, 12],
+      }),
+      zIndexOffset: 1000,
+    })
+      .bindPopup(popupHtml, { className: "tesla-popup" })
+      .addTo(map);
+  } else {
+    gpsMarker.setLatLng([lat, lng]);
+    gpsMarker.setPopupContent(popupHtml);
+  }
+}
+
+export function clearCarPosition() {
+  if (gpsMarker && map) {
+    map.removeLayer(gpsMarker);
+  }
+  gpsMarker = null;
+}
+
+export function locateCar(onStatus) {
+  if (!navigator.geolocation) {
+    if (onStatus) onStatus("GPS not supported in this browser");
+    return;
+  }
+  if (onStatus) onStatus("Locating vehicle…");
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      const { latitude, longitude } = pos.coords;
+      if (map && window.L) {
+        if (gpsMarker) map.removeLayer(gpsMarker);
+        gpsMarker = window.L.marker([latitude, longitude], {
+          icon: window.L.divIcon({
+            className: "tesla-div-icon",
+            html: `<div class="tpin-gps"><span class="tpin-gps-pulse"></span><span class="tpin-gps-dot"></span></div>`,
+            iconSize: [24, 24],
+            iconAnchor: [12, 12],
+          }),
+          zIndexOffset: 1000,
+        })
+          .bindPopup(`<div class="tpop"><div class="tpop-title">Current Position</div><div class="tpop-notes">${latitude.toFixed(4)}, ${longitude.toFixed(4)}</div></div>`, { className: "tesla-popup" })
+          .addTo(map);
+        map.setView([latitude, longitude], 10, { animate: true });
+      }
+      if (onStatus) onStatus("Centered on GPS position");
+    },
+    () => {
+      if (onStatus) onStatus("Location permission denied or unavailable");
+    },
+    { enableHighAccuracy: true, timeout: 8000 }
+  );
+}
+
+export function invalidateSize() {
+  if (map) {
+    setTimeout(() => map.invalidateSize(), 120);
+  }
+}

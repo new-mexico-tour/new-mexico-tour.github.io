@@ -1,0 +1,821 @@
+// Tesla Co-Pilot Modules:
+// 1. Live Weather & Cloudcroft Pass Conditions (Open-Meteo, no API key)
+// 2. Smart SoC / Unplug Target & Cascading CT/MT ETA Calculator
+// 3. Synced Reservation Vault & Offline Dead-Zone SOS Card
+// 4. Synced 4x4 Family Road-Trip Bingo
+// 5. Trip Wrapped Recap + Client-Side PNG Download
+// 6. QR Code Room Join for Tesla 17" screen -> Phones
+
+import {
+  ROUTE_LEGS,
+  WEATHER_POINTS,
+  EMERGENCY_CONTACTS,
+  VAULT_FIELDS,
+  BINGO_ITEMS,
+} from "./trip-data.js";
+import { getLiveTelemetry } from "./telemetry.js";
+
+const WX_CACHE_KEY = "modelx_nm_weather_cache_v1";
+const USABLE_KWH = 95;
+const AVG_DRIVE_MPH = 66;
+
+const LEG_LIST = [
+  { id: "leg-1", tabId: "outbound", dayIdx: 0, label: "Leg 1 · Austin → Dallas (Day 1)" },
+  { id: "leg-2", tabId: "outbound", dayIdx: 1, label: "Leg 2 · Dallas → Santa Fe (Day 2)" },
+  { id: "leg-3b", tabId: "ski", dayIdx: 3, label: "Leg 3B · Santa Fe → White Sands → Carlsbad (Day 4)" },
+  { id: "leg-4", tabId: "return", dayIdx: 4, label: "Leg 4 · Carlsbad Caverns → Austin (Day 5)" },
+];
+const LEG_DEFAULTS = {
+  "leg-1": { defaultDep: "17:00", defaultTz: "CT" },
+  "leg-2": { defaultDep: "06:00", defaultTz: "CT" },
+  "leg-3b": { defaultDep: "07:30", defaultTz: "MT" },
+  "leg-4": { defaultDep: "11:30", defaultTz: "MT" },
+};
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// --- 1. Live Weather & Pass Conditions ---
+function wmoMeta(code) {
+  if (code === 0) return { icon: "☀️", text: "Clear", ice: false };
+  if (code >= 1 && code <= 3) return { icon: "⛅", text: "Cloudy", ice: false };
+  if (code === 45 || code === 48) return { icon: "🌫️", text: "Fog", ice: true };
+  if (code >= 51 && code <= 57) return { icon: "🌧️", text: "Drizzle", ice: code >= 56 };
+  if (code >= 61 && code <= 67) return { icon: "🌧️", text: code >= 66 ? "Freezing Rain" : "Rain", ice: code >= 66 };
+  if (code >= 71 && code <= 77) return { icon: "❄️", text: "Snow", ice: true };
+  if (code >= 80 && code <= 82) return { icon: "🌦️", text: "Showers", ice: false };
+  if (code >= 85 && code <= 86) return { icon: "🌨️", text: "Snow Showers", ice: true };
+  if (code >= 95) return { icon: "⛈️", text: "Storm", ice: true };
+  return { icon: "🌡️", text: "Live", ice: false };
+}
+
+function getPassStatus(tempF, windMph, wmo) {
+  const m = wmoMeta(wmo);
+  if (m.ice || (tempF <= 32 && (wmo >= 51 || windMph >= 28))) {
+    return { cls: "ice", label: "ICE / SNOW" };
+  }
+  if (tempF <= 35 || windMph >= 22) {
+    return { cls: "caution", label: "CAUTION" };
+  }
+  return { cls: "clear", label: "CLEAR" };
+}
+
+function renderWeatherData(container, items, isCached = false) {
+  if (!container || !items || !items.length) return;
+  const chips = items
+    .map((item) => {
+      const m = wmoMeta(item.code);
+      const isPass = Boolean(item.isPass);
+      const badge = isPass
+        ? (() => {
+            const st = getPassStatus(item.tempF, item.windMph, item.code);
+            return `<span class="pass-badge ${st.cls}">${st.label}</span>`;
+          })()
+        : "";
+      return `
+        <div class="wx-chip${isPass ? " is-pass" : ""}" title="${esc(item.label)}: ${esc(m.text)}, ${Math.round(item.tempF)}°F, wind ${Math.round(item.windMph)} mph">
+          <div class="wx-top">
+            <span class="wx-name">${esc(item.label)}</span>
+            ${badge}
+          </div>
+          <div class="wx-val">
+            <span>${m.icon} ${Math.round(item.tempF)}°F</span>
+            <span class="wx-wind">💨 ${Math.round(item.windMph)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  container.innerHTML = `
+    <div class="wx-scroll">${chips}</div>
+    <button type="button" class="wx-refresh" id="wxRefreshBtn" title="${isCached ? "Cached weather — tap to refresh" : "Live Open-Meteo — tap to refresh"}" aria-label="Refresh weather">↻</button>
+  `;
+}
+
+export async function initWeatherStrip(forceRefresh = false) {
+  const host = document.getElementById("weatherStrip");
+  if (!host) return;
+
+  if (!forceRefresh) {
+    try {
+      const raw = localStorage.getItem(WX_CACHE_KEY);
+      if (raw) {
+        const cached = JSON.parse(raw);
+        if (cached && Array.isArray(cached.items) && Date.now() - cached.ts < 15 * 60 * 1000) {
+          renderWeatherData(host, cached.items, true);
+          return;
+        }
+      }
+    } catch {
+      // ignore cache errors
+    }
+  }
+
+  host.innerHTML = `<div class="wx-loading">Loading live weather &amp; Cloudcroft pass…</div>`;
+  try {
+    const lats = WEATHER_POINTS.map((p) => p.lat).join(",");
+    const lngs = WEATHER_POINTS.map((p) => p.lng).join(",");
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lngs}&current=temperature_2m,wind_speed_10m,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const arr = Array.isArray(data) ? data : [data];
+    const items = WEATHER_POINTS.map((pt, i) => ({
+      ...pt,
+      tempF: arr[i]?.current?.temperature_2m ?? 0,
+      windMph: arr[i]?.current?.wind_speed_10m ?? 0,
+      code: arr[i]?.current?.weather_code ?? 0,
+    }));
+    try {
+      localStorage.setItem(WX_CACHE_KEY, JSON.stringify({ ts: Date.now(), items }));
+    } catch {
+      // ignore
+    }
+    renderWeatherData(host, items, false);
+  } catch {
+    try {
+      const cached = JSON.parse(localStorage.getItem(WX_CACHE_KEY) || "null");
+      if (cached && cached.items) {
+        renderWeatherData(host, cached.items, true);
+        return;
+      }
+    } catch {
+      // ignore
+    }
+    host.innerHTML = `<div class="wx-loading">Weather offline — check nmroads.com (511) for Cloudcroft Pass.</div>`;
+  }
+}
+
+// --- 2. Smart SoC / Unplug Target & Cascading CT/MT ETA ---
+function getLegById(legId) {
+  for (const [tabId, legs] of Object.entries(ROUTE_LEGS)) {
+    const found = legs.find((l) => l.id === legId);
+    if (found) return { leg: found, tabId };
+  }
+  return null;
+}
+
+function getZoneForWaypoint(wp) {
+  // Western TX border & NM are Mountain Time (MT); Austin/Dallas/Wichita Falls/Amarillo/Pecos/Ft Stockton are CT
+  if (!wp) return "CT";
+  if (wp.lng < -103.55) return "MT";
+  return "CT";
+}
+
+function parseHHMM(hhmm) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "").trim());
+  if (!m) return 6 * 60;
+  return (parseInt(m[1], 10) % 24) * 60 + (parseInt(m[2], 10) % 60);
+}
+
+function fmtClock(totalMinutes, tz) {
+  const norm = ((Math.round(totalMinutes) % 1440) + 1440) % 1440;
+  const h24 = Math.floor(norm / 60);
+  const mm = String(norm % 60).padStart(2, "0");
+  const ampm = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${mm} ${ampm} ${tz}`;
+}
+
+function segmentEnergyKwh(distMi, elevFromFt, elevToFt, tempF, hasRack) {
+  const baseWhMi = 355;
+  // Cold penalty scales linearly from 0% at 55°F up to +35% at 10°F
+  const coldFactor = tempF >= 55 ? 1 : 1 + Math.min(0.35, ((55 - tempF) / 45) * 0.35);
+  const rackFactor = hasRack ? 1.1 : 1.0;
+  const driveKwh = (distMi * baseWhMi * coldFactor * rackFactor) / 1000;
+  const dElev = (elevToFt || 0) - (elevFromFt || 0);
+  const elevKwh = dElev >= 0 ? (dElev / 1000) * 2.5 : (dElev / 1000) * 1.6;
+  return Math.max(1, driveKwh + elevKwh);
+}
+
+function estChargeMinutes(fromSoc, toSoc, kw) {
+  if (toSoc <= fromSoc) return 0;
+  const deltaKwh = ((toSoc - fromSoc) / 100) * USABLE_KWH;
+  // Effective average charging speed (accounts for taper above 70-80%)
+  let avgKw = kw >= 250 ? 135 : 95;
+  if (toSoc > 85) avgKw *= 0.72;
+  else if (toSoc > 75) avgKw *= 0.85;
+  return Math.max(8, Math.round((deltaKwh / avgKw) * 60));
+}
+
+export function computeLegEtas(departures = {}) {
+  const map = {};
+  for (const meta of LEG_LIST) {
+    const depTime = departures[meta.id];
+    if (!depTime) continue;
+    const def = LEG_DEFAULTS[meta.id] || { defaultTz: "CT" };
+    const found = getLegById(meta.id);
+    if (!found) continue;
+    const wps = found.leg.waypoints;
+    // Track in UTC-like minutes anchored on CT (UTC-6); MT is -60 offset when displaying
+    let curCtMin = parseHHMM(depTime) + (def.defaultTz === "MT" ? 60 : 0);
+    for (let i = 0; i < wps.length; i++) {
+      const wp = wps[i];
+      if (i > 0 && typeof wp.fromMi === "number") {
+        curCtMin += (wp.fromMi / AVG_DRIVE_MPH) * 60;
+      }
+      const tz = getZoneForWaypoint(wp);
+      map[wp.id] = fmtClock(tz === "MT" ? curCtMin - 60 : curCtMin, tz);
+      // Add rough dwell/charge time for intermediate stops
+      if (i < wps.length - 1) {
+        if (wp.id === "wp-white-sands") curCtMin += 135;
+        else if (wp.id === "wp-valley-of-fires") curCtMin += 20;
+        else if (wp.id === "wp-carlsbad-caverns") curCtMin += 180;
+        else if (wp.kind === "supercharger") curCtMin += wp.kw >= 250 ? 22 : 30;
+      }
+    }
+  }
+  return map;
+}
+
+export function renderSocEtaModal(
+  bodyEl,
+  tripState,
+  onSaveDeparture,
+  { isOwner = false, showDates = false, ownerProfile = null, formatTripDay = null } = {}
+) {
+  const savedLegId = tripState._calcLegId || "leg-2";
+  const legMeta = LEG_LIST.find((l) => l.id === savedLegId) || LEG_LIST[1];
+  const legDef = LEG_DEFAULTS[legMeta.id] || { defaultDep: "06:00", defaultTz: "CT" };
+  const currentDep = tripState.departures?.[legMeta.id] || legDef.defaultDep;
+  const live = isOwner ? getLiveTelemetry() : null;
+  const defSoc = live && typeof live.soc === "number" ? live.soc : 100;
+  const defTemp = live && typeof live.outsideTempF === "number" ? live.outsideTempF : 30;
+  const vehicleNote =
+    isOwner && ownerProfile?.vehicle
+      ? `${ownerProfile.vehicle} estimate`
+      : 'AWD EV 20" winter estimate';
+
+  const legLabel = (l) => {
+    if (showDates && typeof formatTripDay === "function") {
+      return l.label.replace(`Day ${l.dayIdx + 1}`, formatTripDay(l.dayIdx));
+    }
+    return l.label;
+  };
+
+  bodyEl.innerHTML = `
+    ${live && typeof live.soc === "number" ? `<p class="check-detail" style="margin:0 0 8px;color:#6ee7b7;">Pre-filled from live ${esc(live.source)}: <strong>${defSoc}% SoC</strong>${typeof live.outsideTempF === "number" ? ` · <strong>${defTemp}°F</strong>` : ""}</p>` : ""}
+    <div class="calc-controls">
+      <div class="field-group full-span">
+        <label class="field-label" for="calcLegSel">Route Leg</label>
+        <select id="calcLegSel" class="field-input">
+          ${LEG_LIST.map((l) => `<option value="${l.id}" ${l.id === legMeta.id ? "selected" : ""}>${esc(legLabel(l))}</option>`).join("")}
+        </select>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="calcSocInput">Start SoC %</label>
+        <input id="calcSocInput" class="field-input" type="number" min="10" max="100" value="${defSoc}" />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="calcTempInput">Outside °F</label>
+        <input id="calcTempInput" class="field-input" type="number" min="-10" max="90" value="${defTemp}" />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="calcDepInput">Depart (${legDef.defaultTz})</label>
+        <input id="calcDepInput" class="field-input" type="time" value="${esc(currentDep)}" />
+      </div>
+      <div class="field-group calc-check-wrap">
+        <label class="calc-toggle">
+          <input id="calcRackChk" type="checkbox" checked />
+          <span>Hitch Ski Rack (+10% drag)</span>
+        </label>
+      </div>
+    </div>
+    <div class="btn-row" style="margin-bottom:12px;">
+      <button type="button" class="btn" id="calcDepartNowBtn">Set Depart = Now</button>
+      <button type="button" class="btn btn-primary" id="calcSaveEtaBtn">Save ETA to Cards</button>
+    </div>
+    <div id="calcTableHost" class="calc-table-wrap"></div>
+  `;
+
+  function recompute() {
+    const legId = bodyEl.querySelector("#calcLegSel").value;
+    const meta = LEG_LIST.find((l) => l.id === legId) || LEG_LIST[1];
+    const def = LEG_DEFAULTS[meta.id] || { defaultDep: "06:00", defaultTz: "CT" };
+    const startSoc = Math.max(10, Math.min(100, Number(bodyEl.querySelector("#calcSocInput").value) || 100));
+    const tempF = Number(bodyEl.querySelector("#calcTempInput").value);
+    const hasRack = bodyEl.querySelector("#calcRackChk").checked;
+    const depStr = bodyEl.querySelector("#calcDepInput").value || def.defaultDep;
+
+    const found = getLegById(legId);
+    const wps = found ? found.leg.waypoints : [];
+    let curSoc = startSoc;
+    let curCtMin = parseHHMM(depStr) + (def.defaultTz === "MT" ? 60 : 0);
+
+    const rows = wps.map((wp, i) => {
+      let arrSoc = curSoc;
+      let segKwh = 0;
+      if (i > 0 && typeof wp.fromMi === "number") {
+        const prev = wps[i - 1];
+        let elevFrom = prev.elevFt;
+        let elevTo = wp.elevFt;
+        if (wp.id === "wp-carlsbad-arrive") {
+          // Account for Cloudcroft 8,676 ft summit climb & descent
+          segKwh =
+            segmentEnergyKwh(20, prev.elevFt, 8676, tempF, hasRack) +
+            segmentEnergyKwh(126, 8676, wp.elevFt, tempF, hasRack);
+        } else {
+          segKwh = segmentEnergyKwh(wp.fromMi, elevFrom, elevTo, tempF, hasRack);
+        }
+        const pctUsed = (segKwh / USABLE_KWH) * 100;
+        arrSoc = Math.max(0, Math.round(curSoc - pctUsed));
+        curCtMin += (wp.fromMi / AVG_DRIVE_MPH) * 60;
+      }
+
+      const tz = getZoneForWaypoint(wp);
+      const eta = fmtClock(tz === "MT" ? curCtMin - 60 : curCtMin, tz);
+
+      // Compute recommended unplug % to reach next stop with >=22% arrival buffer
+      let unplugSoc = null;
+      let chargeMin = 0;
+      if (i < wps.length - 1 && wp.kind === "supercharger") {
+        const nxt = wps[i + 1];
+        const distNext = typeof wp.toMi === "number" ? wp.toMi : 100;
+        const nextKwh =
+          nxt.id === "wp-carlsbad-arrive"
+            ? segmentEnergyKwh(20, wp.elevFt, 8676, tempF, hasRack) +
+              segmentEnergyKwh(126, 8676, nxt.elevFt, tempF, hasRack)
+            : segmentEnergyKwh(distNext, wp.elevFt, nxt.elevFt, tempF, hasRack);
+        const needPct = Math.ceil((nextKwh / USABLE_KWH) * 100) + 22;
+        unplugSoc = Math.max(arrSoc, Math.min(98, Math.max(60, needPct)));
+        chargeMin = estChargeMinutes(arrSoc, unplugSoc, wp.kw || 150);
+        curSoc = unplugSoc;
+        curCtMin += chargeMin;
+      } else if (wp.id === "wp-white-sands") {
+        curCtMin += 135;
+        curSoc = arrSoc;
+      } else if (wp.id === "wp-valley-of-fires") {
+        curCtMin += 20;
+        curSoc = arrSoc;
+      } else if (wp.id === "wp-carlsbad-caverns") {
+        curCtMin += 180;
+        curSoc = arrSoc;
+      } else {
+        curSoc = arrSoc;
+      }
+
+      const socCls = arrSoc < 15 ? "soc-red" : arrSoc < 25 ? "soc-amber" : "soc-green";
+      const shortName = wp.name
+        .replace(" Supercharger", "")
+        .replace(" National Park", "")
+        .replace(" (Phillips 66)", "")
+        .replace(" (QuikTrip)", "")
+        .replace(" (Toot'n Totum)", "")
+        .replace(" (TA Travel Center)", "")
+        .replace(" (Best Western)", "")
+        .replace(" (Lowe's Market)", "")
+        .replace(" (Flying J)", "")
+        .replace(" (Chevron)", "")
+        .replace(" (The Market)", "")
+        .replace(" (14th St V3)", "")
+        .replace(" (Rudy's BBQ)", "");
+
+      return `
+        <tr>
+          <td><strong>${esc(shortName)}</strong><br><small>${esc(eta)}</small></td>
+          <td class="${socCls}"><strong>${arrSoc}%</strong></td>
+          <td>${unplugSoc !== null ? `<strong>${unplugSoc}%</strong>` : "—"}</td>
+          <td>${chargeMin > 0 ? `~${chargeMin}m` : "—"}</td>
+        </tr>
+      `;
+    });
+
+    bodyEl.querySelector("#calcTableHost").innerHTML = `
+      <table class="calc-table">
+        <thead>
+          <tr><th>Stop / ETA</th><th>Arrive</th><th>Unplug</th><th>Charge</th></tr>
+        </thead>
+        <tbody>${rows.join("")}</tbody>
+      </table>
+      <p class="check-detail" style="margin-top:8px;">${esc(vehicleNote)} (95 kWh usable, 355 Wh/mi base, cold penalty, elevation, ≥22% arrival buffer). Always confirm with live Tesla Nav energy graph.</p>
+    `;
+  }
+
+  recompute();
+  bodyEl.querySelectorAll("select, input").forEach((el) => {
+    el.addEventListener("change", () => {
+      if (el.id === "calcLegSel") {
+        tripState._calcLegId = el.value;
+        const m = LEG_LIST.find((l) => l.id === el.value);
+        const d = m ? LEG_DEFAULTS[m.id] : null;
+        if (m && d) {
+          bodyEl.querySelector("#calcDepInput").value = tripState.departures?.[m.id] || d.defaultDep;
+          bodyEl.querySelector("label[for='calcDepInput']").textContent = `Depart (${d.defaultTz})`;
+        }
+      }
+      recompute();
+    });
+    el.addEventListener("input", recompute);
+  });
+
+  bodyEl.querySelector("#calcDepartNowBtn").addEventListener("click", () => {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    bodyEl.querySelector("#calcDepInput").value = `${hh}:${mm}`;
+    recompute();
+  });
+
+  bodyEl.querySelector("#calcSaveEtaBtn").addEventListener("click", () => {
+    const legId = bodyEl.querySelector("#calcLegSel").value;
+    const depVal = bodyEl.querySelector("#calcDepInput").value;
+    onSaveDeparture(legId, depVal);
+  });
+}
+
+// --- 3. Reservation Vault & Offline SOS ---
+export function renderVaultSosModal(bodyEl, tripState, onVaultChange, { isOwner = false } = {}) {
+  const vault = tripState.vault || {};
+  const vaultSectionHtml = isOwner
+    ? `
+      <div class="modal-section">
+        <h3 class="sub-heading">Synced Reservation Vault</h3>
+        <p class="check-detail" style="margin-bottom:10px;">Stored offline on device &amp; synced live to Firebase across your Tesla and phones.</p>
+        ${VAULT_FIELDS.map(
+          (f) => `
+            <div class="field-group" style="margin-bottom:10px;">
+              <label class="field-label" for="vault-${f.key}">${esc(f.label)}</label>
+              <input id="vault-${f.key}" class="field-input" type="text" placeholder="${esc(f.placeholder)}" value="${esc(vault[f.key] || "")}" data-vault-key="${f.key}" />
+            </div>
+          `
+        ).join("")}
+      </div>
+    `
+    : `
+      <div class="modal-section">
+        <div class="vault-locked-card">
+          <div class="vault-lock-icon" aria-hidden="true">🔒</div>
+          <h3 class="sub-heading" style="margin:0 0 6px;">Reservation Vault Locked</h3>
+          <p class="check-detail" style="margin:0 0 12px;">Hotel confirmations, timed-entry ticket codes, passes, and private notes are restricted to the trip owner.</p>
+          <button type="button" class="btn btn-primary" data-open-login="1">Continue with Google</button>
+        </div>
+      </div>
+    `;
+
+  const sosHtml = EMERGENCY_CONTACTS.map(
+    (c) => `
+      <div class="sos-card">
+        <div class="sos-meta">
+          <strong>${esc(c.name)}</strong>
+          <span>${esc(c.detail)}</span>
+        </div>
+        <div class="sos-actions">
+          <a class="mini-btn mini-btn-primary" href="tel:${esc(c.phone.replace(/[^0-9+]/g, ""))}">${esc(c.phone)}</a>
+          <button type="button" class="mini-btn" data-copy-address="${esc(c.phone)}">Copy</button>
+        </div>
+      </div>
+    `
+  ).join("");
+
+  bodyEl.innerHTML = `
+    ${vaultSectionHtml}
+    <div class="modal-section">
+      <h3 class="sub-heading">Offline Dead-Zone Emergency Card</h3>
+      <div class="sos-grid">${sosHtml}</div>
+    </div>
+  `;
+
+  if (isOwner) {
+    bodyEl.querySelectorAll("[data-vault-key]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        onVaultChange(inp.dataset.vaultKey, inp.value);
+      });
+    });
+  }
+}
+
+// --- 4. Synced 4x4 Family Road-Trip Bingo ---
+function countBingos(bingoObj) {
+  const g = BINGO_ITEMS.map((item) => Boolean(bingoObj[item.id]));
+  const lines = [
+    [0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11], [12, 13, 14, 15],
+    [0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15],
+    [0, 5, 10, 15], [3, 6, 9, 12],
+  ];
+  return lines.filter((line) => line.every((idx) => g[idx])).length;
+}
+
+export function renderBingoModal(bodyEl, tripState, onToggleBingo) {
+  const bingo = tripState.bingo || {};
+  const count = BINGO_ITEMS.filter((i) => bingo[i.id]).length;
+  const bingos = countBingos(bingo);
+
+  bodyEl.innerHTML = `
+    <div class="bingo-status">
+      <span><strong>${count} / ${BINGO_ITEMS.length}</strong> spotted</span>
+      <span class="pill ${bingos > 0 ? "pill-rec" : "pill-soc"}">${bingos} Bingo${bingos === 1 ? "" : "s"}!</span>
+    </div>
+    <div class="bingo-grid">
+      ${BINGO_ITEMS.map(
+        (item) => `
+          <button type="button" class="bingo-tile${bingo[item.id] ? " done" : ""}" data-bingo-id="${item.id}">
+            <span class="bingo-check">${bingo[item.id] ? "✓" : "○"}</span>
+            <span>${esc(item.label)}</span>
+          </button>
+        `
+      ).join("")}
+    </div>
+    <p class="check-detail" style="margin-top:10px;">Tap tiles as you spot them — syncs instantly across phones in the back seat and the 17" Tesla screen!</p>
+  `;
+
+  bodyEl.querySelectorAll("[data-bingo-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.bingoId;
+      onToggleBingo(id);
+      renderBingoModal(bodyEl, tripState, onToggleBingo);
+    });
+  });
+}
+
+// --- 5. Trip Wrapped Recap + PNG Download ---
+function computeWrappedStats(tripState, isOwner = false) {
+  let doneCount = 0;
+  let totalCount = 0;
+  for (const cat of Object.values(ROUTE_LEGS)) {
+    for (const leg of cat) {
+      for (const wp of leg.waypoints) {
+        totalCount++;
+        if (tripState.checks?.[wp.id]) doneCount++;
+      }
+    }
+  }
+
+  let lowestSoc = null;
+  let lowestStop = "None logged yet";
+  const memories = [];
+  for (const legs of Object.values(ROUTE_LEGS)) {
+    for (const leg of legs) {
+      for (const wp of leg.waypoints) {
+        const d = tripState.waypoints?.[wp.id];
+        if (!d) continue;
+        if (d.arrivalSoc !== undefined && d.arrivalSoc !== "") {
+          const val = Number(d.arrivalSoc);
+          if (lowestSoc === null || val < lowestSoc) {
+            lowestSoc = val;
+            lowestStop = wp.name.replace(" Supercharger", "");
+          }
+        }
+        if (d.memory || d.rating) {
+          memories.push({
+            name: wp.name.replace(" Supercharger", ""),
+            rating: Number(d.rating) || 0,
+            memory: d.memory || "",
+          });
+        }
+      }
+    }
+  }
+
+  const live = isOwner ? getLiveTelemetry() : null;
+  const hasLiveCar = Boolean(live && (live.odometerMi || live.soc !== null));
+  const totalMiles =
+    live && typeof live.actualTripMi === "number" && live.actualTripMi >= 5
+      ? Math.round(live.actualTripMi)
+      : 1819;
+  const peakElevFt =
+    live && typeof live.maxElevFt === "number" && live.maxElevFt > 10350
+      ? live.maxElevFt
+      : 10350;
+  const livePeakElev = live && typeof live.maxElevFt === "number" ? live.maxElevFt : null;
+  const peakChargeKw = live && typeof live.peakChargeKw === "number" ? live.peakChargeKw : 0;
+  const realKwh = live && typeof live.totalChargedKwh === "number" ? live.totalChargedKwh : 0;
+  if (live && typeof live.minSocObserved === "number" && live.minSocObserved > 0) {
+    if (lowestSoc === null || live.minSocObserved < lowestSoc) {
+      lowestSoc = live.minSocObserved;
+      lowestStop = `${live.carName || "TeslaMate"} live min`;
+    }
+  }
+  const estKwh = realKwh >= 5 ? Math.round(realKwh) : Math.round(totalMiles * 0.44);
+  const estEvCost = Math.round(estKwh * 0.34); // Blended Supercharger + overnight hotel L2
+  const estGasCost = Math.round((totalMiles / 17) * 3.85); // Comparable 3-row performance SUV (premium)
+  const savings = estGasCost - estEvCost;
+  const bingoCount = BINGO_ITEMS.filter((i) => tripState.bingo?.[i.id]).length;
+
+  return {
+    doneCount,
+    totalCount,
+    totalMiles,
+    peakElevFt,
+    livePeakElev,
+    peakChargeKw,
+    realKwh,
+    hasLiveCar,
+    carName: live?.carName || null,
+    lowestSoc,
+    lowestStop,
+    estKwh,
+    estEvCost,
+    estGasCost,
+    savings,
+    bingoCount,
+    memories,
+  };
+}
+
+function downloadWrappedPng(stats, { isOwner = false, showDates = false, ownerProfile = null, dateRange = "" } = {}) {
+  const c = document.createElement("canvas");
+  c.width = 1080;
+  c.height = 1350;
+  const ctx = c.getContext("2d");
+
+  // OLED Dark Gradient BG
+  const grad = ctx.createLinearGradient(0, 0, 1080, 1350);
+  grad.addColorStop(0, "#0a0c10");
+  grad.addColorStop(0.55, "#111827");
+  grad.addColorStop(1, "#09101f");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 1080, 1350);
+
+  // Subtle Tesla accent bar
+  ctx.fillStyle = "#E82127";
+  ctx.fillRect(80, 76, 88, 8);
+
+  const kickerDate = showDates && dateRange ? dateRange.toUpperCase() : "5-DAY WINTER LOOP";
+  const kickerVeh = isOwner && ownerProfile?.vehicle ? `${ownerProfile.vehicle.toUpperCase()} · ` : "EV ROAD TRIP · ";
+  ctx.fillStyle = "#93b4ff";
+  ctx.font = "700 24px Inter, sans-serif";
+  ctx.fillText(`${kickerVeh}${kickerDate}${isOwner ? "" : " (SAMPLE)"}`, 80, 132);
+
+  ctx.fillStyle = "#f4f6fa";
+  ctx.font = "700 50px Inter, sans-serif";
+  const mainTitle = isOwner && ownerProfile?.title ? ownerProfile.title : "New Mexico Winter EV";
+  ctx.fillText(mainTitle.slice(0, 28), 80, 205);
+  ctx.fillText(isOwner && ownerProfile?.title ? "Trip Recap" : "Road Trip Sample", 80, 268);
+
+  ctx.fillStyle = "#98a2b3";
+  ctx.font = "500 24px Inter, sans-serif";
+  ctx.fillText("Austin → Dallas → Santa Fe → White Sands → Carlsbad → Austin", 80, 318);
+
+  const tiles = [
+    ["TOTAL MILES", `${stats.totalMiles.toLocaleString()} mi`, "#3E6AE1"],
+    ["PEAK ELEVATION", `${stats.peakElevFt.toLocaleString()} ft`, "#22D3EE"],
+    ["WAYPOINTS", `${stats.doneCount} / ${stats.totalCount}`, "#10B981"],
+    [
+      stats.peakChargeKw > 0 ? "PEAK CHARGE kW" : "EST. ENERGY",
+      stats.peakChargeKw > 0 ? `${Math.round(stats.peakChargeKw)} kW` : `~${stats.estKwh} kWh`,
+      "#f59e0b",
+    ],
+    [
+      stats.savings > 0 ? "EST. GAS SAVINGS" : "EST. EV COST",
+      stats.savings > 0 ? `~$${stats.savings}` : `~$${stats.estEvCost}`,
+      "#10B981",
+    ],
+    ["LOWEST ARR. SoC", stats.lowestSoc !== null ? `${stats.lowestSoc}%` : "—", "#E82127"],
+  ];
+
+  tiles.forEach(([k, v, col], idx) => {
+    const row = Math.floor(idx / 2);
+    const colIdx = idx % 2;
+    const x = 80 + colIdx * 476;
+    const y = 390 + row * 190;
+    ctx.fillStyle = "rgba(255,255,255,0.05)";
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(x, y, 444, 158, 22);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = col;
+    ctx.fillRect(x, y + 24, 6, 110);
+
+    ctx.fillStyle = "#98a2b3";
+    ctx.font = "700 20px Inter, sans-serif";
+    ctx.fillText(k, x + 32, y + 58);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "700 50px Inter, sans-serif";
+    ctx.fillText(v, x + 32, y + 122);
+  });
+
+  // Memories section
+  ctx.fillStyle = "#f4f6fa";
+  ctx.font = "700 28px Inter, sans-serif";
+  ctx.fillText("Trip Highlights & Memories", 80, 1020);
+
+  if (stats.memories.length) {
+    stats.memories.slice(0, 4).forEach((m, i) => {
+      const stars = "★".repeat(m.rating) + "☆".repeat(Math.max(0, 5 - m.rating));
+      ctx.fillStyle = "#fcd34d";
+      ctx.font = "600 22px Inter, sans-serif";
+      ctx.fillText(`${m.name}  ${m.rating ? stars : ""}`, 80, 1068 + i * 56);
+      ctx.fillStyle = "#cbd5e1";
+      ctx.font = "400 21px Inter, sans-serif";
+      ctx.fillText(m.memory.slice(0, 62), 80, 1094 + i * 56);
+    });
+  } else {
+    ctx.fillStyle = "#98a2b3";
+    ctx.font = "400 24px Inter, sans-serif";
+    ctx.fillText("Log memories & star ratings on stops to fill your keepsake card!", 80, 1072);
+  }
+
+  ctx.fillStyle = "#6b7280";
+  ctx.font = "500 20px Inter, sans-serif";
+  ctx.fillText("Generated by new-mexico-tour-2026.web.app", 80, 1290);
+
+  const link = document.createElement("a");
+  link.download = isOwner
+    ? "private-trip-wrapped.png"
+    : "nm-winter-ev-sample-wrapped.png";
+  link.href = c.toDataURL("image/png");
+  link.click();
+}
+
+export function renderWrappedModal(
+  bodyEl,
+  tripState,
+  { isOwner = false, showDates = false, ownerProfile = null, dateRange = "" } = {}
+) {
+  const s = computeWrappedStats(tripState, isOwner);
+  const memHtml = s.memories.length
+    ? s.memories
+        .map(
+          (m) => `
+            <div class="wrapped-mem">
+              <div class="wrapped-mem-top">
+                <strong>${esc(m.name)}</strong>
+                <span class="wrapped-stars">${"★".repeat(m.rating)}${"☆".repeat(Math.max(0, 5 - m.rating))}</span>
+              </div>
+              ${m.memory ? `<p>${esc(m.memory)}</p>` : ""}
+            </div>
+          `
+        )
+        .join("")
+    : `<p class="check-detail">No stop memories logged yet — tap <strong>★ Memory</strong> on any stop card to build your keepsake!</p>`;
+
+  const wrappedTitle =
+    isOwner && ownerProfile?.title
+      ? `${ownerProfile.title} — Wrapped`
+      : "New Mexico Winter EV Trip Wrapped";
+
+  bodyEl.innerHTML = `
+    <div class="wrapped-hero">
+      <div class="wrapped-kicker">${
+        isOwner
+          ? s.hasLiveCar
+            ? `LIVE TESLAMATE · ${esc(s.carName || "OWNER VEHICLE")}`
+            : "OWNER TRIP RECAP"
+          : showDates && dateRange
+          ? `${esc(dateRange.toUpperCase())} · PUBLIC RECAP`
+          : "SAMPLE TRIP RECAP"
+      }</div>
+      <h3>${esc(wrappedTitle)}</h3>
+      <p>Austin → Dallas → Santa Fe → White Sands → Carlsbad → Austin</p>
+    </div>
+    <div class="wrapped-grid">
+      <div class="wrapped-stat"><span>TOTAL MILES</span><strong>${s.totalMiles.toLocaleString()} mi</strong>${s.hasLiveCar ? `<small>${s.totalMiles === 1819 ? "Planned loop (auto-updates live)" : "Live odometer"}</small>` : ""}</div>
+      <div class="wrapped-stat"><span>PEAK ELEVATION</span><strong>${s.peakElevFt.toLocaleString()} ft</strong>${s.livePeakElev ? `<small>Live recorded max: ${s.livePeakElev.toLocaleString()} ft</small>` : ""}</div>
+      <div class="wrapped-stat"><span>${s.peakChargeKw > 0 ? "PEAK CHARGE" : "WAYPOINTS DONE"}</span><strong>${s.peakChargeKw > 0 ? `${Math.round(s.peakChargeKw)} kW` : `${s.doneCount} / ${s.totalCount}`}</strong>${s.realKwh > 0 ? `<small>${s.realKwh.toFixed(1)} kWh added live</small>` : ""}</div>
+      <div class="wrapped-stat"><span>BINGO SPOTTED</span><strong>${s.bingoCount} / 16</strong></div>
+      <div class="wrapped-stat"><span>LOWEST SoC</span><strong>${s.lowestSoc !== null ? `${s.lowestSoc}%` : "—"}</strong><small>${esc(s.lowestStop)}</small></div>
+      <div class="wrapped-stat"><span>${s.savings > 0 ? "EST. GAS SAVINGS" : "EST. EV COST"}</span><strong>${s.savings > 0 ? `~$${s.savings}` : `~$${s.estEvCost}`}</strong><small>~$${s.estEvCost} EV vs ~$${s.estGasCost} premium SUV</small></div>
+    </div>
+    <div class="modal-section" style="margin-top:12px;">
+      <h3 class="sub-heading">${isOwner ? "Private Trip Memories" : "Trip Memories (Local Sample)"}</h3>
+      ${memHtml}
+    </div>
+    <div class="btn-row">
+      <button type="button" class="btn btn-primary" id="downloadWrappedBtn">Download Recap PNG</button>
+    </div>
+  `;
+
+  bodyEl.querySelector("#downloadWrappedBtn").addEventListener("click", () => {
+    downloadWrappedPng(s, { isOwner, showDates, ownerProfile, dateRange });
+  });
+}
+
+// --- 6. QR Code Room Join ---
+export function renderRoomQr(containerEl, tripId) {
+  if (!containerEl) return;
+  const joinUrl = `${window.location.origin}${window.location.pathname}?trip=${encodeURIComponent(tripId)}`;
+  if (typeof window.qrcode === "function") {
+    try {
+      const qr = window.qrcode(0, "M");
+      qr.addData(joinUrl);
+      qr.make();
+      containerEl.innerHTML = `
+        <div class="qr-svg-wrap">${qr.createSvgTag(4, 2)}</div>
+        <div class="qr-meta">
+          <strong>Scan from phone to join</strong>
+          <small>${esc(joinUrl)}</small>
+        </div>
+      `;
+      return;
+    } catch {
+      // fallback below
+    }
+  }
+  containerEl.innerHTML = `
+    <div class="qr-meta">
+      <strong>Share Room Link</strong>
+      <small>${esc(joinUrl)}</small>
+    </div>
+  `;
+}

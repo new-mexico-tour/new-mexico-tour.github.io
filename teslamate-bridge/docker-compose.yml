@@ -1,0 +1,74 @@
+services:
+  teslamate:
+    image: teslamate/teslamate:latest
+    restart: unless-stopped
+    environment:
+      - TZ=America/Chicago
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - DATABASE_USER=teslamate
+      - DATABASE_PASS=${DATABASE_PASS}
+      - DATABASE_NAME=teslamate
+      - DATABASE_HOST=database
+      - MQTT_HOST=mosquitto
+    ports:
+      - "127.0.0.1:4040:4000"
+    volumes:
+      - ./import:/opt/app/import
+    depends_on:
+      - database
+      - mosquitto
+
+  database:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=teslamate
+      - POSTGRES_PASSWORD=${DATABASE_PASS}
+      - POSTGRES_DB=teslamate
+    volumes:
+      - teslamate-db:/var/lib/postgresql/data
+
+  grafana:
+    image: teslamate/grafana:latest
+    restart: unless-stopped
+    environment:
+      - TZ=America/Chicago
+      - DATABASE_USER=teslamate
+      - DATABASE_PASS=${DATABASE_PASS}
+      - DATABASE_NAME=teslamate
+      - DATABASE_HOST=database
+    ports:
+      - "127.0.0.1:3005:3000"
+    volumes:
+      - teslamate-grafana-data:/var/lib/grafana
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    command: mosquitto -c /mosquitto-no-auth.conf
+    volumes:
+      - mosquitto-data:/mosquitto/data
+
+  firebase-bridge:
+    build: .
+    restart: unless-stopped
+    environment:
+      - MQTT_HOST=mosquitto
+      - MQTT_PORT=1883
+      - CAR_ID=${CAR_ID:-1}
+      - TRIP_ID=${TRIP_ID:-my-ev-trip}
+      - FIREBASE_DB_URL=${FIREBASE_DB_URL:-https://new-mexico-tour-2026-default-rtdb.firebaseio.com}
+      - FIREBASE_API_KEY=${FIREBASE_API_KEY:-}
+      - FIREBASE_BRIDGE_EMAIL=${FIREBASE_BRIDGE_EMAIL:-}
+      - FIREBASE_BRIDGE_PASSWORD=${FIREBASE_BRIDGE_PASSWORD:-}
+      - HOME_LAT=${HOME_LAT:-}
+      - HOME_LNG=${HOME_LNG:-}
+      - HOME_MASK_MI=${HOME_MASK_MI:-0.5}
+      - PUSH_INTERVAL=10
+    depends_on:
+      - mosquitto
+
+volumes:
+  teslamate-db:
+  teslamate-grafana-data:
+  mosquitto-data:

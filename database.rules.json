@@ -1,0 +1,24 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "ownerProfile": {
+      ".read": "auth != null && auth.uid === 'sO5UBlWKEvbOEWis2QMHU9WbUMD2' && auth.token.firebase.sign_in_provider === 'google.com'",
+      ".write": false
+    },
+    "trips": {
+      "$tripId": {
+        ".read": "auth != null && auth.uid === 'sO5UBlWKEvbOEWis2QMHU9WbUMD2' && auth.token.firebase.sign_in_provider === 'google.com'",
+        ".write": "auth != null && auth.uid === 'sO5UBlWKEvbOEWis2QMHU9WbUMD2' && auth.token.firebase.sign_in_provider === 'google.com'",
+        ".validate": "newData.hasChildren(['updatedAt']) && newData.child('updatedAt').isNumber()"
+      }
+    },
+    "telemetry": {
+      "$tripId": {
+        ".read": "auth != null && ((auth.uid === 'sO5UBlWKEvbOEWis2QMHU9WbUMD2' && auth.token.firebase.sign_in_provider === 'google.com') || auth.uid === 'NFWrFgQCwpd5gLVUyb8Kw47z0ki2')",
+        ".write": "auth != null && auth.uid === 'NFWrFgQCwpd5gLVUyb8Kw47z0ki2'",
+        ".validate": "newData.hasChildren(['updatedAt']) && newData.child('updatedAt').isNumber()"
+      }
+    }
+  }
+}
