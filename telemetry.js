@@ -4,6 +4,7 @@
 // elevation/power/odometer, geofence auto-checkoff, and auto Arrival/Departure SoC logging.
 
 import { ROUTE_LEGS } from "./trip-data.js";
+import { SUPERCHARGERS } from "./superchargers.js";
 
 const CONFIG_KEY = "modelx_tm_telemetry_cfg_v1";
 
@@ -30,6 +31,8 @@ let rangeOverlayEnabled = true;
 let rangeOverlayPinned = false;
 const rangeRouteCache = new Map();
 let rangeFetchKey = null;
+let lastZoneChargers = [];
+let lastRangeContext = null;
 
 let hooks = {
   onTelemetry: null,
@@ -201,8 +204,9 @@ function startOwnerGpsWatch() {
   gpsWatchId = navigator.geolocation.watchPosition(
     (pos) => {
       if (!ownerMode) return;
-      // Keep TeslaMate primary whenever it reported a fresh GPS position within 15s
-      if (Date.now() - lastTeslaMateAt < 15000) return;
+      // Keep TeslaMate primary whenever it reported recently (5 min) or vehicle is parked/charging/asleep
+      if (Date.now() - lastTeslaMateAt < 5 * 60 * 1000) return;
+      if (live && live.source === "TeslaMate" && live.state && live.state !== "driving") return;
       const { latitude, longitude, speed, heading } = pos.coords;
       const speedMph = typeof speed === "number" && speed >= 0 ? speed * 2.23694 : null;
       processSample({
@@ -655,8 +659,8 @@ export function handleFirebaseTelemetry(remote) {
     return;
   }
   const ageMs = Date.now() - (Number(remote.updatedAt) || 0);
-  if (ageMs > 6 * 60 * 60 * 1000) {
-    setStatus("Bridge snapshot is stale (>6 hr old)");
+  if (ageMs > 48 * 60 * 60 * 1000) {
+    setStatus("Bridge snapshot is stale (>48 hr old)");
     return;
   }
   setStatus(
@@ -691,8 +695,10 @@ export function computeRangeEstimate({
 
   const usableKwhNow = Math.max(0, (Math.max(0, Math.min(100, Number(soc) || 0)) / 100) * USABLE_KWH);
   const safeKwhNow = Math.max(0, ((Math.max(0, Math.min(100, Number(soc) || 0)) - 10) / 100) * USABLE_KWH);
+  const kwhAbove20 = Math.max(0, ((Math.max(0, Math.min(100, Number(soc) || 0)) - 20) / 100) * USABLE_KWH);
   const maxReachMi = Math.max(0, (usableKwhNow * 1000) / whPerMi);
   const safeReachMi = Math.max(0, (safeKwhNow * 1000) / whPerMi);
+  const reach20Mi = Math.max(0, (kwhAbove20 * 1000) / whPerMi);
   const tripKwh = (Math.max(0, distanceMi) * whPerMi) / 1000 + elevKwh;
   const arrivalSoc = Math.round(((usableKwhNow - tripKwh) / USABLE_KWH) * 100);
   const needChargePct = arrivalSoc < 10 ? Math.min(100, Math.max(0, 10 - arrivalSoc)) : 0;
@@ -701,10 +707,115 @@ export function computeRangeEstimate({
     whPerMi: Math.round(whPerMi),
     maxReachMi: Math.round(maxReachMi),
     safeReachMi: Math.round(safeReachMi),
+    reach20Mi: Math.round(reach20Mi),
     arrivalSoc,
     needChargePct,
     elevDeltaFt: Math.round(elevDeltaFt),
   };
+}
+
+export function findZoneSuperchargers({
+  lat,
+  lng,
+  soc,
+  whPerMi,
+  maxReachMi,
+  safeReachMi,
+  reach20Mi,
+  arrivalSoc,
+  routeCoords,
+  distMi,
+}) {
+  if (
+    arrivalSoc >= 20 ||
+    !Array.isArray(routeCoords) ||
+    routeCoords.length < 2 ||
+    !whPerMi ||
+    !(maxReachMi > 5)
+  ) {
+    return [];
+  }
+
+  // Sample routeCoords every ~2.5 mi (always including start and end)
+  const samples = [];
+  let cum = 0;
+  let lastSampleCum = -10;
+  samples.push({ lat: routeCoords[0][0], lng: routeCoords[0][1], cumMi: 0 });
+  lastSampleCum = 0;
+  for (let i = 1; i < routeCoords.length; i++) {
+    const a = routeCoords[i - 1];
+    const b = routeCoords[i];
+    cum += milesBetween(a[0], a[1], b[0], b[1]);
+    if (cum - lastSampleCum >= 2.5 || i === routeCoords.length - 1) {
+      samples.push({ lat: b[0], lng: b[1], cumMi: cum });
+      lastSampleCum = cum;
+    }
+  }
+
+  const USABLE_KWH = 95;
+  const clampedSoc = Math.max(0, Math.min(100, Number(soc) || 0));
+  const usableKwhNow = (clampedSoc / 100) * USABLE_KWH;
+  const minSoc = clampedSoc > 20 ? 8 : 3;
+  const maxSoc = clampedSoc > 20 ? 24 : Math.max(20, Math.round(clampedSoc));
+  const maxReachBuffer = clampedSoc > 20 ? 4 : 3;
+  const routeLimitMi = typeof distMi === "number" && distMi > 0 ? distMi + 5 : cum + 5;
+
+  const candidates = [];
+  for (const sc of SUPERCHARGERS) {
+    let bestPt = null;
+    let offRouteAirMi = Infinity;
+    for (let i = 0; i < samples.length; i++) {
+      const pt = samples[i];
+      const d = milesBetween(pt.lat, pt.lng, sc.lat, sc.lng);
+      if (d < offRouteAirMi) {
+        offRouteAirMi = d;
+        bestPt = pt;
+      }
+    }
+    if (!bestPt || offRouteAirMi > 15 || bestPt.cumMi > routeLimitMi) continue;
+
+    const estDriveMi = Math.max(
+      bestPt.cumMi + offRouteAirMi * 1.18,
+      milesBetween(lat, lng, sc.lat, sc.lng) * 1.12
+    );
+    if (estDriveMi > maxReachMi - maxReachBuffer) continue;
+
+    const scArrivalSoc = Math.round(((usableKwhNow - (estDriveMi * whPerMi) / 1000) / USABLE_KWH) * 100);
+    if (scArrivalSoc < minSoc || scArrivalSoc > maxSoc) continue;
+
+    const detourMi = Math.round(offRouteAirMi * 1.18 * 10) / 10;
+    const inCoreBand = scArrivalSoc >= 10 && scArrivalSoc <= 20;
+    const score =
+      offRouteAirMi * 2.5 -
+      (sc.kw >= 325 ? 6 : sc.kw >= 250 ? 3 : 0) -
+      Math.min(sc.stalls || 0, 24) * 0.15 +
+      Math.abs(scArrivalSoc - 15) * 0.35;
+
+    candidates.push({
+      ...sc,
+      estDriveMi: Math.round(estDriveMi * 10) / 10,
+      detourMi,
+      arrivalSoc: scArrivalSoc,
+      routeMi: Math.round(bestPt.cumMi * 10) / 10,
+      inCoreBand,
+      _score: score,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (a.inCoreBand !== b.inCoreBand) return a.inCoreBand ? -1 : 1;
+    return a._score - b._score;
+  });
+
+  return candidates.slice(0, 8).map(({ _score, ...rest }) => rest);
+}
+
+export function getZoneChargerById(id) {
+  return lastZoneChargers.find((sc) => sc.id === id) || null;
+}
+
+export function getLastRangeContext() {
+  return lastRangeContext ? { ...lastRangeContext } : null;
 }
 
 export function buildOrderedPlanStops(customStops = []) {
@@ -922,6 +1033,21 @@ function computeLiveRangePanel() {
     distanceMi: distMi,
   });
 
+  const zoneChargers = findZoneSuperchargers({
+    lat: live.lat,
+    lng: live.lng,
+    soc: live.soc,
+    whPerMi: est.whPerMi,
+    maxReachMi: est.maxReachMi,
+    safeReachMi: est.safeReachMi,
+    reach20Mi: est.reach20Mi,
+    arrivalSoc: est.arrivalSoc,
+    routeCoords,
+    distMi,
+  });
+  lastZoneChargers = zoneChargers;
+  lastRangeContext = { dest, live: { ...live }, zoneChargers };
+
   if (typeof hooks.onRangeOverlay === "function") {
     hooks.onRangeOverlay({
       enabled: showOverlay,
@@ -929,10 +1055,12 @@ function computeLiveRangePanel() {
       lng: live.lng,
       soc: live.soc,
       safeReachMi: est.safeReachMi,
+      reach20Mi: est.reach20Mi,
       maxReachMi: est.maxReachMi,
       whPerMi: est.whPerMi,
       dest,
       viaStops,
+      zoneChargers,
       routeCoords,
       distMi,
       durMin,
@@ -964,6 +1092,27 @@ function computeLiveRangePanel() {
     ? `<div class="hud-range-via">↪ Via ${viaStops.length} detour${viaStops.length > 1 ? "s" : ""}: ${esc(viaStops.map((s) => s.name).join(" → "))}</div>`
     : "";
 
+  const zoneScHtml = zoneChargers.length
+    ? `<div class="hud-range-sc">
+        <div class="hud-range-sc-head">⚡ 10–20% ZONE CHARGERS (${zoneChargers.length} in reach)</div>
+        <div class="hud-range-sc-list">
+          ${zoneChargers
+            .slice(0, 4)
+            .map(
+              (sc) => `<div class="hud-range-sc-row" data-focus-zone-sc="${esc(sc.id)}" role="button" tabindex="0">
+                <div class="hud-range-sc-main">
+                  <strong>${esc(sc.name)}</strong>
+                  <small>${sc.kw} kW · ${sc.stalls}st · ~${sc.estDriveMi} mi · ${sc.detourMi <= 1.5 ? "on route" : `+${sc.detourMi} mi off`}</small>
+                </div>
+                <span class="hud-range-sc-soc${sc.inCoreBand ? " is-core" : ""}">~${sc.arrivalSoc}%</span>
+                <button type="button" class="hud-range-sc-add" data-add-zone-sc="${esc(sc.id)}" title="Add Supercharger to trip plan">+ Plan</button>
+              </div>`
+            )
+            .join("")}
+        </div>
+      </div>`
+    : "";
+
   return `
     <div class="hud-range-box">
       <div class="hud-range-top">
@@ -992,6 +1141,7 @@ function computeLiveRangePanel() {
           <small>${est.maxReachMi} max · ${est.whPerMi} Wh/mi</small>
         </div>
       </div>
+      ${zoneScHtml}
     </div>
   `;
 }

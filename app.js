@@ -5,7 +5,7 @@ import {
   ROUTE_LEGS,
   HOTEL_GROUPS,
 } from "./trip-data.js";
-import { initFirebase, isFirebaseConfigured } from "./firebase-config.js";
+import { initFirebase, isFirebaseConfigured, firebaseConfig } from "./firebase-config.js";
 import {
   initMap,
   updateMapState,
@@ -14,6 +14,7 @@ import {
   focusWaypoint,
   focusHotel,
   focusCustomStop,
+  focusZoneCharger,
   setBaseLayer,
   toggleFallback,
   toggleHotels,
@@ -37,6 +38,9 @@ import {
   handleFirebaseTelemetry,
   renderLiveCarBar,
   milesBetween,
+  getZoneChargerById,
+  getLastRangeContext,
+  buildOrderedPlanStops,
 } from "./telemetry.js";
 import {
   initWeatherStrip,
@@ -69,10 +73,53 @@ let firebaseCtx = null;
 let firebaseUnsubscribe = null;
 let telemetryUnsubscribe = null;
 let ownerProfileUnsubscribe = null;
+let restFallbackTimer = null;
+let lastRealtimeTelemetryAt = 0;
 let pendingRemotePush = false;
 let toastTimer = null;
 let baseLayerMode = "dark";
 let mobileMapState = "normal";
+
+function findWaypointById(tabId, wpId) {
+  for (const leg of ROUTE_LEGS[tabId] || []) {
+    const wp = leg.waypoints.find((w) => w.id === wpId);
+    if (wp) return wp;
+  }
+  return null;
+}
+
+const _startWpRef = findWaypointById("outbound", "wp-depart-austin");
+const _finishWpRef = findWaypointById("return", "wp-arrive-austin");
+const DEFAULT_START_WP = _startWpRef
+  ? { name: _startWpRef.name, lat: _startWpRef.lat, lng: _startWpRef.lng, address: _startWpRef.address, mapQuery: _startWpRef.mapQuery }
+  : null;
+const DEFAULT_FINISH_WP = _finishWpRef
+  ? { name: _finishWpRef.name, lat: _finishWpRef.lat, lng: _finishWpRef.lng, address: _finishWpRef.address, mapQuery: _finishWpRef.mapQuery }
+  : null;
+
+function applyOwnerHomeOverride(home) {
+  const startWp = findWaypointById("outbound", "wp-depart-austin");
+  const finishWp = findWaypointById("return", "wp-arrive-austin");
+  if (isOwner && home && typeof home.lat === "number" && typeof home.lng === "number") {
+    if (startWp) {
+      startWp.name = home.name || "Depart Home";
+      startWp.lat = home.lat;
+      startWp.lng = home.lng;
+      startWp.address = home.address || "Home";
+      startWp.mapQuery = `${home.lat},${home.lng}`;
+    }
+    if (finishWp) {
+      finishWp.name = home.returnName || "Arrive Home";
+      finishWp.lat = home.lat;
+      finishWp.lng = home.lng;
+      finishWp.address = home.address || "Home";
+      finishWp.mapQuery = `${home.lat},${home.lng}`;
+    }
+  } else {
+    if (startWp && DEFAULT_START_WP) Object.assign(startWp, DEFAULT_START_WP);
+    if (finishWp && DEFAULT_FINISH_WP) Object.assign(finishWp, DEFAULT_FINISH_WP);
+  }
+}
 
 async function sha256Hex(str) {
   const bytes = new TextEncoder().encode(String(str || "").trim().toLowerCase());
@@ -258,6 +305,10 @@ function detachFirebaseListeners() {
     ownerProfileUnsubscribe();
     ownerProfileUnsubscribe = null;
   }
+  if (restFallbackTimer) {
+    clearInterval(restFallbackTimer);
+    restFallbackTimer = null;
+  }
 }
 
 function updateBrandAndAuthUI() {
@@ -344,22 +395,31 @@ async function applyAuthState(user) {
   if (isOwner) {
     enableAutoFollow();
     ownerProfile = null;
+    applyOwnerHomeOverride(null);
     tripId = loadSavedTripId();
     tripState = loadLocalState(tripId);
     const noteEl = document.getElementById("firebaseModeNote");
     if (noteEl) {
       noteEl.textContent = `Firebase Realtime Database active at /trips/${tripId}. Owner-only authenticated sync.`;
     }
+    updateSyncPill("local", "Syncing…");
     updateBrandAndAuthUI();
     renderAll();
     setTelemetryOwnerMode(true);
     attachOwnerProfileListener();
     attachTripListener();
+    fetchOwnerDataViaRest(true);
+    restFallbackTimer = setInterval(() => {
+      if (isOwner && Date.now() - lastRealtimeTelemetryAt > 12000) {
+        fetchOwnerDataViaRest(false);
+      }
+    }, 10000);
     if (pendingRemotePush && navigator.onLine) {
       pushToFirebase();
     }
   } else {
     ownerProfile = null;
+    applyOwnerHomeOverride(null);
     tripId = SAMPLE_TRIP_ID;
     tripState = loadLocalState(SAMPLE_TRIP_ID);
     pendingRemotePush = false;
@@ -367,6 +427,87 @@ async function applyAuthState(user) {
     updateBrandAndAuthUI();
     updateSyncPill(navigator.onLine ? "local" : "offline", navigator.onLine ? "Sample" : "Offline");
     renderAll();
+  }
+}
+
+function applyOwnerProfile(prof) {
+  if (!prof || typeof prof !== "object") return;
+  ownerProfile = prof;
+  applyOwnerHomeOverride(prof.home || null);
+  if (prof.tripId && typeof prof.tripId === "string" && prof.tripId !== tripId) {
+    const cleaned = prof.tripId.trim().replace(/[^a-zA-Z0-9_-]/g, "");
+    if (cleaned) {
+      tripId = cleaned;
+      safeSetStorage(TRIP_ID_KEY, tripId);
+      tripState = loadLocalState(tripId);
+      const noteEl = document.getElementById("firebaseModeNote");
+      if (noteEl) {
+        noteEl.textContent = `Firebase Realtime Database active at /trips/${tripId}. Owner-only authenticated sync.`;
+      }
+      attachTripListener();
+    }
+  }
+  updateBrandAndAuthUI();
+  renderAll();
+}
+
+async function fetchOwnerDataViaRest(includeProfileAndTrip = false) {
+  if (!isOwner || !currentUser || typeof currentUser.getIdToken !== "function") return;
+  try {
+    const token = await currentUser.getIdToken();
+    const base = String(firebaseConfig.databaseURL || "").replace(/\/+$/, "");
+    if (!base || !token) return;
+    const authQ = `auth=${encodeURIComponent(token)}`;
+    const reqs = [];
+    if (includeProfileAndTrip) {
+      reqs.push(
+        fetch(`${base}/ownerProfile.json?${authQ}`, { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((prof) => {
+            if (prof && typeof prof === "object") applyOwnerProfile(prof);
+          })
+          .catch(() => {})
+      );
+      reqs.push(
+        fetch(`${base}/trips/${encodeURIComponent(tripId)}.json?${authQ}`, { cache: "no-store" })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((remote) => {
+            if (remote && typeof remote === "object") {
+              const remoteTs = Number(remote.updatedAt) || 0;
+              if ((tripState.updatedAt || 0) === 0 || remoteTs > (tripState.updatedAt || 0)) {
+                tripState = normalizeState(remote);
+                saveLocalState();
+                renderAll();
+              }
+              updateSyncPill(
+                navigator.onLine ? "synced" : "offline",
+                navigator.onLine ? "Synced" : "Offline"
+              );
+            }
+          })
+          .catch(() => {})
+      );
+    }
+    reqs.push(
+      fetch(`${base}/telemetry/${encodeURIComponent(tripId)}.json?${authQ}`, { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((remote) => {
+          if (remote && typeof remote === "object") {
+            handleFirebaseTelemetry(remote);
+            const lbl = document.getElementById("syncStatusText")?.textContent;
+            if (lbl === "Syncing…" || lbl === "Sample") {
+              updateSyncPill(
+                navigator.onLine ? "synced" : "offline",
+                navigator.onLine ? "Synced" : "Offline"
+              );
+            }
+          }
+        })
+        .catch(() => {})
+    );
+    await Promise.all(reqs);
+  } catch {
+    // Silent fallback retry on next interval
   }
 }
 
@@ -379,26 +520,7 @@ function attachOwnerProfileListener() {
   const profRef = firebaseCtx.ref(firebaseCtx.db, "ownerProfile");
   ownerProfileUnsubscribe = firebaseCtx.onValue(
     profRef,
-    (snapshot) => {
-      const prof = snapshot.val();
-      if (!prof || typeof prof !== "object") return;
-      ownerProfile = prof;
-      if (prof.tripId && typeof prof.tripId === "string" && prof.tripId !== tripId) {
-        const cleaned = prof.tripId.trim().replace(/[^a-zA-Z0-9_-]/g, "");
-        if (cleaned) {
-          tripId = cleaned;
-          safeSetStorage(TRIP_ID_KEY, tripId);
-          tripState = loadLocalState(tripId);
-          const noteEl = document.getElementById("firebaseModeNote");
-          if (noteEl) {
-            noteEl.textContent = `Firebase Realtime Database active at /trips/${tripId}. Owner-only authenticated sync.`;
-          }
-          attachTripListener();
-        }
-      }
-      updateBrandAndAuthUI();
-      renderAll();
-    },
+    (snapshot) => applyOwnerProfile(snapshot.val()),
     () => {}
   );
 }
@@ -471,7 +593,10 @@ function attachTripListener() {
   const telRef = firebaseCtx.ref(firebaseCtx.db, `telemetry/${tripId}`);
   telemetryUnsubscribe = firebaseCtx.onValue(
     telRef,
-    (snapshot) => handleFirebaseTelemetry(snapshot.val()),
+    (snapshot) => {
+      lastRealtimeTelemetryAt = Date.now();
+      handleFirebaseTelemetry(snapshot.val());
+    },
     () => {}
   );
 }
@@ -1348,6 +1473,88 @@ function bindEvents() {
     if (copyBtn) {
       const addr = copyBtn.getAttribute("data-copy-address");
       if (addr) copyText(addr, `Copied: ${addr}`);
+      return;
+    }
+
+    const addZoneBtn = e.target.closest("[data-add-zone-sc]");
+    if (addZoneBtn) {
+      const scId = addZoneBtn.getAttribute("data-add-zone-sc");
+      const sc = getZoneChargerById(scId);
+      if (!sc) return;
+      if (!Array.isArray(tripState.customStops)) tripState.customStops = [];
+      const existing = tripState.customStops.find(
+        (s) => s.id === `cs-${sc.id}` || (typeof s.lat === "number" && milesBetween(s.lat, s.lng, sc.lat, sc.lng) < 0.2)
+      );
+      if (existing) {
+        selectedItemId = existing.id;
+        activeTab = existing.tabId;
+        renderAll();
+        focusCustomStop(existing.id);
+        showToast("Supercharger already in your plan");
+        return;
+      }
+      const ctx = getLastRangeContext();
+      const ordered = buildOrderedPlanStops(tripState.customStops);
+      const destEntry = ctx?.dest ? ordered.find((s) => s.id === ctx.dest.id) : null;
+      const tabId =
+        destEntry?.tabId ||
+        (["outbound", "ski", "return"].includes(activeTab) ? activeTab : "outbound");
+      const tabWaypoints = ordered.filter((s) => s.tabId === tabId && !s.isCustom);
+      const originLat = ctx?.live?.lat;
+      const originLng = ctx?.live?.lng;
+      let afterWpId = tabWaypoints[0]?.id || "wp-depart-austin";
+      if (typeof originLat === "number" && typeof originLng === "number") {
+        for (const wp of tabWaypoints) {
+          if (milesBetween(originLat, originLng, wp.lat, wp.lng) < sc.estDriveMi) {
+            afterWpId = wp.id;
+          }
+        }
+      }
+      const stopObj = {
+        id: `cs-${sc.id}`,
+        name: `${sc.name} Supercharger`,
+        address: sc.address,
+        lat: sc.lat,
+        lng: sc.lng,
+        tabId,
+        afterWpId,
+        kind: "charger",
+        notes: `${sc.kw} kW · ${sc.stalls} stalls · Added from 10–20% range finder`,
+        extraMi: sc.detourMi,
+        extraMin: Math.max(2, Math.round(sc.detourMi * 1.4)),
+        createdAt: Date.now(),
+      };
+      // Insert right before the first custom stop in the same slot farther than this charger
+      let insertIdx = tripState.customStops.length;
+      if (typeof originLat === "number" && typeof originLng === "number") {
+        for (let i = 0; i < tripState.customStops.length; i++) {
+          const st = tripState.customStops[i];
+          if (
+            st.tabId === tabId &&
+            st.afterWpId === afterWpId &&
+            typeof st.lat === "number" &&
+            typeof st.lng === "number" &&
+            milesBetween(originLat, originLng, st.lat, st.lng) > sc.estDriveMi
+          ) {
+            insertIdx = i;
+            break;
+          }
+        }
+      }
+      tripState.customStops.splice(insertIdx, 0, stopObj);
+      selectedItemId = stopObj.id;
+      activeTab = tabId;
+      commitChange();
+      renderAll();
+      focusCustomStop(stopObj.id);
+      showToast(`Added ${sc.name} Supercharger to plan`);
+      return;
+    }
+
+    const focusZoneRow = e.target.closest("[data-focus-zone-sc]");
+    if (focusZoneRow) {
+      const scId = focusZoneRow.getAttribute("data-focus-zone-sc");
+      if (scId) focusZoneCharger(scId);
       return;
     }
 

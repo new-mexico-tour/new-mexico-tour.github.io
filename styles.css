@@ -2690,6 +2690,160 @@ a {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
 }
 
+.tpin-range-20 {
+  border-color: #38BDF8;
+  color: #bae6fd;
+  background: rgba(15, 18, 24, 0.92);
+}
+
+.tpin-sc-zone {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1.5px solid #38BDF8;
+  color: #f8fafc;
+  font-size: 0.64rem;
+  font-weight: 800;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);
+  cursor: pointer;
+}
+
+.tpin-sc-zone.is-core {
+  border-color: #F59E0B;
+  background: rgba(30, 18, 6, 0.95);
+}
+
+.tpin-sc-bolt {
+  color: #fbbf24;
+}
+
+.tpin-sc-soc {
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.22);
+  color: #86efac;
+  font-size: 0.58rem;
+  font-weight: 800;
+}
+
+.tpin-sc-zone.is-core .tpin-sc-soc {
+  background: rgba(245, 158, 11, 0.24);
+  color: #fde68a;
+}
+
+.hud-range-sc {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(56, 189, 248, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hud-range-sc-head {
+  font-size: 0.6rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  color: #bae6fd;
+}
+
+.hud-range-sc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hud-range-sc-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  background: rgba(10, 12, 16, 0.8);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.hud-range-sc-row:hover {
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.09);
+}
+
+.hud-range-sc-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.hud-range-sc-main strong {
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-range-sc-main small {
+  font-size: 0.59rem;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-range-sc-soc {
+  flex-shrink: 0;
+  font-size: 0.64rem;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: #bae6fd;
+}
+
+.hud-range-sc-soc.is-core {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.hud-range-sc-add {
+  flex-shrink: 0;
+  min-height: 24px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(34, 197, 94, 0.55);
+  background: rgba(34, 197, 94, 0.18);
+  color: #dcfce7;
+  font-size: 0.62rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hud-range-sc-add:hover {
+  background: rgba(34, 197, 94, 0.3);
+}
+
+.leaflet-container .tpop-btn-add {
+  background: rgba(34, 197, 94, 0.22);
+  border-color: rgba(34, 197, 94, 0.65);
+  color: #dcfce7;
+}
+
+.leaflet-container .tpop-btn-add:hover {
+  background: rgba(34, 197, 94, 0.34);
+}
+
 .sec-chip {
   font-size: 0.68rem;
   font-weight: 600;

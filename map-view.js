@@ -32,6 +32,9 @@ let hotelGroup = null;
 let customStopGroup = null;
 let detourGroup = null;
 let rangeGroup = null;
+let zoneChargerGroup = null;
+let zoneChargerMarkers = new Map();
+let lastZoneChargersKey = "";
 let gpsMarker = null;
 let autoFollow = true;
 let hasCenteredOnCar = false;
@@ -809,6 +812,7 @@ export function initMap(containerId, { onSelect } = {}) {
 
   darkLayer.addTo(map);
   rangeGroup = L.layerGroup().addTo(map);
+  zoneChargerGroup = L.layerGroup().addTo(map);
   routeGroup = L.layerGroup().addTo(map);
   avoidGroup = L.layerGroup().addTo(map);
   fallbackGroup = L.layerGroup().addTo(map);
@@ -1038,6 +1042,16 @@ function drawDetourPolyline(coords) {
 
 async function updateDetourGuidance(lat, lng) {
   if (rangeOverlayActive) return;
+  const startWp = ROUTE_LEGS.outbound?.[0]?.waypoints?.[0];
+  if (
+    startWp &&
+    typeof startWp.lat === "number" &&
+    typeof startWp.lng === "number" &&
+    haversineMi(lat, lng, startWp.lat, startWp.lng) <= 0.5
+  ) {
+    clearDetourRoute();
+    return;
+  }
   const nearest = findNearestRoutePoint(lat, lng);
   if (!nearest) return;
   if (nearest.distMi <= 0.15) {
@@ -1197,16 +1211,49 @@ function splitRouteByDistance(coords, safeMi, maxMi) {
   return { greenCoords, amberCoords, redCoords, safePoint, maxPoint };
 }
 
+function pointAtRouteDistance(coords, targetMi) {
+  if (!Array.isArray(coords) || coords.length < 2 || !(targetMi > 0)) return null;
+  let cum = 0;
+  for (let i = 1; i < coords.length; i++) {
+    const a = coords[i - 1];
+    const b = coords[i];
+    const seg = haversineMi(a[0], a[1], b[0], b[1]);
+    if (seg > 0 && cum + seg >= targetMi) {
+      const f = (targetMi - cum) / seg;
+      return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+    }
+    cum += seg;
+  }
+  return null;
+}
+
 export function clearRangeOverlay() {
   rangeOverlayActive = false;
   if (rangeGroup) rangeGroup.clearLayers();
+  if (zoneChargerGroup) zoneChargerGroup.clearLayers();
+  zoneChargerMarkers.clear();
+  lastZoneChargersKey = "";
+}
+
+export function focusZoneCharger(scId) {
+  if (!map || !scId) return;
+  const m = zoneChargerMarkers.get(scId);
+  if (!m) return;
+  autoFollow = false;
+  map.setView(m.getLatLng(), Math.max(map.getZoom(), 11), { animate: true });
+  m.openPopup();
 }
 
 export function updateRangeOverlay(data) {
   if (!map || !window.L || !rangeGroup) return;
   rangeGroup.clearLayers();
   rangeOverlayActive = Boolean(data && data.enabled && typeof data.lat === "number" && typeof data.lng === "number");
-  if (!rangeOverlayActive) return;
+  if (!rangeOverlayActive) {
+    if (zoneChargerGroup) zoneChargerGroup.clearLayers();
+    zoneChargerMarkers.clear();
+    lastZoneChargersKey = "";
+    return;
+  }
   clearDetourRoute();
 
   const L = window.L;
@@ -1234,6 +1281,19 @@ export function updateRangeOverlay(data) {
       opacity: 0.85,
       fillColor: "#22C55E",
       fillOpacity: 0.13,
+      interactive: false,
+    }).addTo(rangeGroup);
+  }
+  // Subtle 20% ring when destination cannot be reached comfortably
+  if (data.arrivalSoc < 20 && typeof data.reach20Mi === "number" && data.reach20Mi > 0) {
+    L.circle([data.lat, data.lng], {
+      radius: data.reach20Mi * ROAD_TO_AIR * MI_TO_M,
+      color: "#38BDF8",
+      weight: 1.5,
+      opacity: 0.55,
+      dashArray: "4 6",
+      fillColor: "#38BDF8",
+      fillOpacity: 0.03,
       interactive: false,
     }).addTo(rangeGroup);
   }
@@ -1276,6 +1336,21 @@ export function updateRangeOverlay(data) {
         interactive: false,
       }).addTo(rangeGroup);
     }
+    if (data.arrivalSoc < 20 && typeof data.reach20Mi === "number" && data.reach20Mi > 15 && data.distMi > data.reach20Mi) {
+      const pt20 = pointAtRouteDistance(data.routeCoords, data.reach20Mi);
+      if (pt20) {
+        L.marker(pt20, {
+          icon: L.divIcon({
+            className: "tesla-div-icon",
+            html: `<div class="tpin tpin-range-limit tpin-range-20">⚡ 20% left · ${Math.round(data.reach20Mi)} mi</div>`,
+            iconSize: [122, 24],
+            iconAnchor: [61, 12],
+          }),
+          interactive: false,
+          zIndexOffset: 790,
+        }).addTo(rangeGroup);
+      }
+    }
     if (safePoint && data.distMi > (data.safeReachMi || 0)) {
       L.marker(safePoint, {
         icon: L.divIcon({
@@ -1287,6 +1362,51 @@ export function updateRangeOverlay(data) {
         interactive: false,
         zIndexOffset: 800,
       }).addTo(rangeGroup);
+    }
+  }
+
+  // Interactive 10%–20% zone Supercharger pins (rebuilt only when list/SoC changes so open popups stay open)
+  if (zoneChargerGroup) {
+    const chargers = Array.isArray(data.zoneChargers) ? data.zoneChargers : [];
+    const nextKey = chargers.map((c) => `${c.id}:${c.arrivalSoc}`).join("|");
+    if (nextKey !== lastZoneChargersKey) {
+      lastZoneChargersKey = nextKey;
+      zoneChargerGroup.clearLayers();
+      zoneChargerMarkers.clear();
+      for (const sc of chargers) {
+        const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(sc.address || sc.name)}`;
+        const detourNote = sc.detourMi <= 1.5 ? "Right on route" : `~${sc.detourMi} mi off route`;
+        const marker = L.marker([sc.lat, sc.lng], {
+          icon: L.divIcon({
+            className: "tesla-div-icon",
+            html: `<div class="tpin tpin-sc-zone${sc.inCoreBand ? " is-core" : ""}"><span class="tpin-sc-bolt">⚡</span><span>${sc.kw}</span><span class="tpin-sc-soc">${sc.arrivalSoc}%</span></div>`,
+            iconSize: [74, 24],
+            iconAnchor: [37, 12],
+            popupAnchor: [0, -12],
+          }),
+          zIndexOffset: sc.inCoreBand ? 860 : 820,
+        }).bindPopup(
+          `<div class="tpop">
+            <div class="tpop-title">${esc(sc.name)}</div>
+            <div class="tpop-pills">
+              <span class="tpop-pill tpop-power">⚡ ${sc.kw} kW</span>
+              <span class="tpop-pill">${sc.stalls} stalls</span>
+              <span class="tpop-pill tpop-soc">Arrive ~${sc.arrivalSoc}%</span>
+              <span class="tpop-pill">~${sc.estDriveMi} mi</span>
+            </div>
+            <div class="tpop-notes">10–20% battery zone · ${esc(detourNote)}</div>
+            ${sc.address ? `<div class="tpop-addr">${esc(sc.address)}</div>` : ""}
+            <div class="tpop-actions">
+              <button type="button" class="tpop-btn tpop-btn-add" data-add-zone-sc="${esc(sc.id)}">+ Add Detour</button>
+              ${sc.address ? `<button type="button" class="tpop-btn" data-copy-address="${esc(sc.address)}">Copy Addr</button>` : ""}
+              <a class="tpop-btn tpop-btn-primary" href="${mapsUrl}" target="_blank" rel="noopener noreferrer">Maps ↗</a>
+            </div>
+          </div>`,
+          { maxWidth: 295, className: "tesla-popup" }
+        );
+        marker.addTo(zoneChargerGroup);
+        zoneChargerMarkers.set(sc.id, marker);
+      }
     }
   }
 }
