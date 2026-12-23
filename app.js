@@ -155,7 +155,7 @@ function loadSavedTripId() {
 
 function createEmptyState() {
   return {
-    updatedAt: Date.now(),
+    updatedAt: 0,
     checks: {},
     waypoints: {},
     vault: {},
@@ -179,7 +179,7 @@ function normalizeCustomStops(raw) {
 
 function normalizeState(parsed) {
   return {
-    updatedAt: Number(parsed?.updatedAt) || Date.now(),
+    updatedAt: Number(parsed?.updatedAt) || 0,
     checks: parsed?.checks && typeof parsed.checks === "object" ? parsed.checks : {},
     waypoints:
       parsed?.waypoints && typeof parsed.waypoints === "object" ? parsed.waypoints : {},
@@ -451,7 +451,7 @@ function attachTripListener() {
       const remote = snapshot.val();
       if (remote && typeof remote === "object") {
         const remoteTs = Number(remote.updatedAt) || 0;
-        if (remoteTs > (tripState.updatedAt || 0)) {
+        if ((tripState.updatedAt || 0) === 0 || remoteTs > (tripState.updatedAt || 0)) {
           tripState = normalizeState(remote);
           saveLocalState();
           renderAll();
