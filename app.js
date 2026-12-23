@@ -81,6 +81,26 @@ let pendingRemotePush = false;
 let toastTimer = null;
 let baseLayerMode = "dark";
 let mobileMapState = "normal";
+let sidePanelHidden = false;
+
+function setSidePanelHidden(hidden) {
+  sidePanelHidden = Boolean(hidden);
+  const grid = document.querySelector(".cockpit-grid");
+  const handle = document.getElementById("sidePanelHandle");
+  const chev = document.getElementById("sidePanelChevron");
+  if (grid) grid.classList.toggle("panel-hidden", sidePanelHidden);
+  if (handle) {
+    handle.setAttribute("aria-expanded", sidePanelHidden ? "false" : "true");
+    handle.setAttribute("aria-label", sidePanelHidden ? "Show side panel" : "Hide side panel");
+    handle.setAttribute(
+      "title",
+      sidePanelHidden ? "Swipe right or tap to show side panel" : "Swipe left or tap to hide side panel"
+    );
+  }
+  if (chev) chev.textContent = sidePanelHidden ? "›" : "‹";
+  invalidateSize();
+  setTimeout(() => invalidateSize(), 260);
+}
 
 function findWaypointById(tabId, wpId) {
   for (const leg of ROUTE_LEGS[tabId] || []) {
@@ -1837,6 +1857,103 @@ function bindEvents() {
     document.getElementById("tmStatusLine").textContent = getTelemetryStatus();
     showToast("Telemetry settings saved");
   });
+
+  // Side panel swipe gestures + edge grab handle (Tesla 17" / desktop >= 960px)
+  const controlPane = document.querySelector(".control-pane");
+  const edgeSwipe = document.getElementById("panelEdgeSwipe");
+  const panelHandle = document.getElementById("sidePanelHandle");
+  let handleDraggedAt = 0;
+
+  if (controlPane) {
+    let sx = 0;
+    let sy = 0;
+    let active = false;
+    controlPane.addEventListener(
+      "touchstart",
+      (e) => {
+        if (window.innerWidth < 960 || sidePanelHidden || e.touches.length !== 1) return;
+        if (e.target.closest("input, select, textarea, .weather-strip")) return;
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+        active = true;
+      },
+      { passive: true }
+    );
+    controlPane.addEventListener(
+      "touchend",
+      (e) => {
+        if (!active || !e.changedTouches.length) return;
+        active = false;
+        const dx = e.changedTouches[0].clientX - sx;
+        const dy = e.changedTouches[0].clientY - sy;
+        if (dx <= -56 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+          setSidePanelHidden(true);
+        }
+      },
+      { passive: true }
+    );
+  }
+
+  if (edgeSwipe) {
+    let sx = 0;
+    let sy = 0;
+    let active = false;
+    edgeSwipe.addEventListener(
+      "touchstart",
+      (e) => {
+        if (window.innerWidth < 960 || !sidePanelHidden || e.touches.length !== 1) return;
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+        active = true;
+      },
+      { passive: true }
+    );
+    edgeSwipe.addEventListener(
+      "touchend",
+      (e) => {
+        if (!active || !e.changedTouches.length) return;
+        active = false;
+        const dx = e.changedTouches[0].clientX - sx;
+        const dy = e.changedTouches[0].clientY - sy;
+        if (dx >= 36 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          setSidePanelHidden(false);
+        }
+      },
+      { passive: true }
+    );
+  }
+
+  if (panelHandle) {
+    let sx = 0;
+    let sy = 0;
+    let active = false;
+    panelHandle.addEventListener("pointerdown", (e) => {
+      if (window.innerWidth < 960) return;
+      sx = e.clientX;
+      sy = e.clientY;
+      active = true;
+      if (panelHandle.setPointerCapture) {
+        try {
+          panelHandle.setPointerCapture(e.pointerId);
+        } catch {}
+      }
+    });
+    panelHandle.addEventListener("pointerup", (e) => {
+      if (!active) return;
+      active = false;
+      const dx = e.clientX - sx;
+      const dy = e.clientY - sy;
+      if (Math.abs(dx) >= 30 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+        handleDraggedAt = Date.now();
+        setSidePanelHidden(dx < 0);
+      }
+    });
+    panelHandle.addEventListener("click", () => {
+      if (window.innerWidth < 960) return;
+      if (Date.now() - handleDraggedAt < 350) return;
+      setSidePanelHidden(!sidePanelHidden);
+    });
+  }
 
   document.getElementById("openSettingsBtn").addEventListener("click", () => {
     updateBrandAndAuthUI();

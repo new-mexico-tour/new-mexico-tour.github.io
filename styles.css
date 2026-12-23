@@ -1552,6 +1552,11 @@ a {
     grid-template-columns: minmax(430px, 470px) 1fr;
     height: calc(100vh - var(--topbar-h));
     overflow: hidden;
+    transition: grid-template-columns 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .cockpit-grid.panel-hidden {
+    grid-template-columns: 0px 1fr;
   }
 
   /* Left scrollable checklist/controls, Right full-height map */
@@ -1560,6 +1565,83 @@ a {
     height: 100%;
     overflow: hidden;
     border-right: 1px solid var(--hairline);
+    transition: opacity 0.2s ease;
+    min-width: 0;
+  }
+
+  .cockpit-grid.panel-hidden .control-pane {
+    opacity: 0;
+    border-right: none;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .panel-edge-swipe {
+    display: none;
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 28px;
+    z-index: 640;
+    touch-action: pan-y;
+  }
+
+  .cockpit-grid.panel-hidden .panel-edge-swipe {
+    display: block;
+  }
+
+  .side-panel-handle {
+    position: absolute;
+    left: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 650;
+    width: 24px;
+    height: 74px;
+    border-radius: 0 12px 12px 0;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-left: none;
+    background: rgba(12, 15, 22, 0.9);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    color: #e2e8f0;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 0;
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.45);
+    touch-action: none;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+  }
+
+  .side-panel-handle::before {
+    content: "";
+    position: absolute;
+    inset: -14px -16px -14px 0;
+  }
+
+  .side-panel-handle:hover,
+  .side-panel-handle:active {
+    background: rgba(30, 41, 59, 0.95);
+    border-color: rgba(62, 106, 225, 0.7);
+    color: #ffffff;
+  }
+
+  .sph-grip {
+    width: 3px;
+    height: 18px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.35);
+  }
+
+  .sph-chev {
+    font-size: 1rem;
+    line-height: 1;
+    font-weight: 700;
   }
 
   .tab-nav {
@@ -3241,4 +3323,9 @@ a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+
+.side-panel-handle,
+.panel-edge-swipe {
+  display: none;
 }
