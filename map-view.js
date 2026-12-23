@@ -29,6 +29,7 @@ let markerGroup = null;
 let avoidGroup = null;
 let fallbackGroup = null;
 let hotelGroup = null;
+let customStopGroup = null;
 let detourGroup = null;
 let gpsMarker = null;
 let autoFollow = true;
@@ -39,8 +40,10 @@ let detourAbort = null;
 
 let waypointMarkers = new Map();
 let hotelMarkers = new Map();
+let customStopMarkers = new Map();
 let currentTab = "preflight";
 let currentChecks = {};
+let currentCustomStops = [];
 let selectedId = null;
 let onSelectCallback = null;
 
@@ -306,8 +309,10 @@ function renderRoutesAndMarkers() {
   avoidGroup.clearLayers();
   fallbackGroup.clearLayers();
   hotelGroup.clearLayers();
+  if (customStopGroup) customStopGroup.clearLayers();
   waypointMarkers.clear();
   hotelMarkers.clear();
+  customStopMarkers.clear();
 
   const isLoopView = currentTab === "preflight" || currentTab === "hotels";
 
@@ -525,6 +530,77 @@ function renderRoutesAndMarkers() {
     }
   }
 
+  // Saved custom detours (friend's house, overnight, food, etc.)
+  const detourMeta = {
+    overnight: { icon: "🏠", label: "Overnight" },
+    food: { icon: "🍴", label: "Food" },
+    scenic: { icon: "🧭", label: "Scenic" },
+    charger: { icon: "⚡", label: "Charger" },
+    detour: { icon: "★", label: "Detour" },
+  };
+  if (customStopGroup && currentCustomStops.length) {
+    for (const stop of currentCustomStops) {
+      if (!isLoopView && stop.tabId !== currentTab) continue;
+      if (Array.isArray(stop.routeCoords) && stop.routeCoords.length >= 2) {
+        L.polyline(stop.routeCoords, {
+          color: "#0a0c10",
+          weight: 7,
+          opacity: 0.68,
+          lineCap: "round",
+          lineJoin: "round",
+          interactive: false,
+        }).addTo(customStopGroup);
+        L.polyline(stop.routeCoords, {
+          color: "#F59E0B",
+          weight: 4,
+          opacity: 0.95,
+          dashArray: "8 7",
+          lineCap: "round",
+          lineJoin: "round",
+          interactive: false,
+        }).addTo(customStopGroup);
+      }
+      const isDone = Boolean(currentChecks[stop.id]);
+      const meta = detourMeta[stop.kind] || detourMeta.detour;
+      const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(stop.address || stop.name)}`;
+      const extraPill =
+        typeof stop.extraMi === "number" && stop.extraMi > 0
+          ? `<span class="tpop-pill">+${stop.extraMi} mi${stop.extraMin ? ` (+${stop.extraMin}m)` : ""}</span>`
+          : "";
+      const marker = L.marker([stop.lat, stop.lng], {
+        icon: L.divIcon({
+          className: "tesla-div-icon",
+          html: `<div class="tpin tpin-custom-detour${isDone ? " is-done" : ""}${selectedId === stop.id ? " is-selected" : ""}"><span class="tpin-lbl">${isDone ? "✓" : meta.icon}</span></div>`,
+          iconSize: [32, 32],
+          iconAnchor: [16, 16],
+          popupAnchor: [0, -14],
+        }),
+        zIndexOffset: selectedId === stop.id ? 960 : 520,
+      }).bindPopup(
+        `<div class="tpop">
+          <div class="tpop-title">${esc(stop.name)}</div>
+          <div class="tpop-pills">
+            <span class="tpop-pill tpop-detour">${esc(meta.label)}</span>
+            ${extraPill}
+          </div>
+          ${stop.address ? `<div class="tpop-addr">${esc(stop.address)}</div>` : ""}
+          ${stop.notes ? `<div class="tpop-notes">${esc(stop.notes)}</div>` : ""}
+          <div class="tpop-actions">
+            ${stop.address ? `<button type="button" class="tpop-btn" data-copy-address="${esc(stop.address)}">Copy Addr</button>` : ""}
+            <a class="tpop-btn tpop-btn-primary" href="${mapsUrl}" target="_blank" rel="noopener noreferrer">Maps ↗</a>
+          </div>
+        </div>`,
+        { maxWidth: 295, className: "tesla-popup" }
+      );
+      marker.on("click", () => {
+        selectedId = stop.id;
+        if (onSelectCallback) onSelectCallback({ type: "custom", id: stop.id, tabId: stop.tabId });
+      });
+      marker.addTo(customStopGroup);
+      customStopMarkers.set(stop.id, marker);
+    }
+  }
+
   renderElevationProfile();
 }
 
@@ -620,7 +696,78 @@ export function initMap(containerId, { onSelect } = {}) {
   if (!el) return false;
   if (!window.L) {
     el.innerHTML = `<div class="map-offline-msg">Map unavailable offline — waypoint addresses and Google Maps links still work.</div>`;
-    renderElevationProfile();
+    // Saved custom detours (friend's house, overnight, food, etc.)
+  const detourMeta = {
+    overnight: { icon: "🏠", label: "Overnight" },
+    food: { icon: "🍴", label: "Food" },
+    scenic: { icon: "🧭", label: "Scenic" },
+    charger: { icon: "⚡", label: "Charger" },
+    detour: { icon: "★", label: "Detour" },
+  };
+  if (customStopGroup && currentCustomStops.length) {
+    for (const stop of currentCustomStops) {
+      if (!isLoopView && stop.tabId !== currentTab) continue;
+      if (Array.isArray(stop.routeCoords) && stop.routeCoords.length >= 2) {
+        L.polyline(stop.routeCoords, {
+          color: "#0a0c10",
+          weight: 7,
+          opacity: 0.68,
+          lineCap: "round",
+          lineJoin: "round",
+          interactive: false,
+        }).addTo(customStopGroup);
+        L.polyline(stop.routeCoords, {
+          color: "#F59E0B",
+          weight: 4,
+          opacity: 0.95,
+          dashArray: "8 7",
+          lineCap: "round",
+          lineJoin: "round",
+          interactive: false,
+        }).addTo(customStopGroup);
+      }
+      const isDone = Boolean(currentChecks[stop.id]);
+      const meta = detourMeta[stop.kind] || detourMeta.detour;
+      const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(stop.address || stop.name)}`;
+      const extraPill =
+        typeof stop.extraMi === "number" && stop.extraMi > 0
+          ? `<span class="tpop-pill">+${stop.extraMi} mi${stop.extraMin ? ` (+${stop.extraMin}m)` : ""}</span>`
+          : "";
+      const marker = L.marker([stop.lat, stop.lng], {
+        icon: L.divIcon({
+          className: "tesla-div-icon",
+          html: `<div class="tpin tpin-custom-detour${isDone ? " is-done" : ""}${selectedId === stop.id ? " is-selected" : ""}"><span class="tpin-lbl">${isDone ? "✓" : meta.icon}</span></div>`,
+          iconSize: [32, 32],
+          iconAnchor: [16, 16],
+          popupAnchor: [0, -14],
+        }),
+        zIndexOffset: selectedId === stop.id ? 960 : 520,
+      }).bindPopup(
+        `<div class="tpop">
+          <div class="tpop-title">${esc(stop.name)}</div>
+          <div class="tpop-pills">
+            <span class="tpop-pill tpop-detour">${esc(meta.label)}</span>
+            ${extraPill}
+          </div>
+          ${stop.address ? `<div class="tpop-addr">${esc(stop.address)}</div>` : ""}
+          ${stop.notes ? `<div class="tpop-notes">${esc(stop.notes)}</div>` : ""}
+          <div class="tpop-actions">
+            ${stop.address ? `<button type="button" class="tpop-btn" data-copy-address="${esc(stop.address)}">Copy Addr</button>` : ""}
+            <a class="tpop-btn tpop-btn-primary" href="${mapsUrl}" target="_blank" rel="noopener noreferrer">Maps ↗</a>
+          </div>
+        </div>`,
+        { maxWidth: 295, className: "tesla-popup" }
+      );
+      marker.on("click", () => {
+        selectedId = stop.id;
+        if (onSelectCallback) onSelectCallback({ type: "custom", id: stop.id, tabId: stop.tabId });
+      });
+      marker.addTo(customStopGroup);
+      customStopMarkers.set(stop.id, marker);
+    }
+  }
+
+  renderElevationProfile();
     return false;
   }
 
@@ -662,6 +809,7 @@ export function initMap(containerId, { onSelect } = {}) {
   routeGroup = L.layerGroup().addTo(map);
   avoidGroup = L.layerGroup().addTo(map);
   fallbackGroup = L.layerGroup().addTo(map);
+  customStopGroup = L.layerGroup().addTo(map);
   detourGroup = L.layerGroup().addTo(map);
   markerGroup = L.layerGroup().addTo(map);
   hotelGroup = L.layerGroup().addTo(map);
@@ -675,14 +823,28 @@ export function initMap(containerId, { onSelect } = {}) {
   return true;
 }
 
-export function updateMapState(activeTab, checks, nextSelectedId = null) {
+export function updateMapState(activeTab, checks, nextSelectedId = null, customStops = null) {
   const tabChanged = activeTab !== currentTab;
   currentTab = activeTab;
   currentChecks = checks || {};
   if (nextSelectedId !== null) selectedId = nextSelectedId;
+  if (Array.isArray(customStops)) currentCustomStops = customStops;
   renderRoutesAndMarkers();
   if (tabChanged) {
     fitActiveRoute();
+  }
+}
+
+export function focusCustomStop(stopId) {
+  if (!map) return;
+  const stop = currentCustomStops.find((s) => s.id === stopId);
+  if (!stop) return;
+  selectedId = stopId;
+  renderRoutesAndMarkers();
+  map.setView([stop.lat, stop.lng], 12, { animate: true });
+  const marker = customStopMarkers.get(stopId);
+  if (marker) {
+    setTimeout(() => marker.openPopup(), 220);
   }
 }
 
@@ -801,6 +963,25 @@ function findNearestRoutePoint(lat, lng) {
       if (d < bestDist) {
         bestDist = d;
         bestPt = [pLat, pLng];
+      }
+    }
+  }
+  for (const stop of currentCustomStops) {
+    if (Array.isArray(stop.routeCoords)) {
+      for (let i = 0; i < stop.routeCoords.length; i++) {
+        const [pLat, pLng] = stop.routeCoords[i];
+        const d = haversineMi(lat, lng, pLat, pLng);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPt = [pLat, pLng];
+        }
+      }
+    }
+    if (typeof stop.lat === "number" && typeof stop.lng === "number") {
+      const d = haversineMi(lat, lng, stop.lat, stop.lng);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPt = [stop.lat, stop.lng];
       }
     }
   }

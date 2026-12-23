@@ -2145,6 +2145,179 @@ a {
   pointer-events: none;
 }
 
+/* --- Saved Custom Detours (Address Search + Map Pins + Inline Cards) --- */
+.copilot-btn-detour {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.copilot-btn-detour:hover {
+  background: rgba(245, 158, 11, 0.22);
+}
+
+.mini-detour-btn {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mini-detour-btn:hover {
+  background: rgba(245, 158, 11, 0.24);
+}
+
+.wp-card.is-detour {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: linear-gradient(145deg, rgba(245, 158, 11, 0.08), rgba(18, 21, 28, 0.96));
+}
+
+.pill-detour {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.tpop-detour {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.tpin-custom-detour {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #F59E0B;
+  border: 2.5px solid #FFFFFF;
+  color: #0a0c10;
+  display: grid;
+  place-items: center;
+  font-size: 0.92rem;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.6);
+}
+
+.tpin-custom-detour.is-done {
+  background: var(--emerald);
+  color: #fff;
+}
+
+.act-btn-danger {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.act-btn-danger:hover {
+  background: rgba(239, 68, 68, 0.18);
+}
+
+.detour-search-row {
+  display: flex;
+  gap: 8px;
+}
+
+.detour-search-row .field-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.detour-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.detour-result-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--hairline);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.detour-result-item:hover,
+.detour-result-item.selected {
+  border-color: #F59E0B;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.detour-result-item strong {
+  font-size: 0.86rem;
+}
+
+.detour-result-item span {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.detour-selected-box {
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  font-size: 0.78rem;
+  color: #fde68a;
+}
+
+.detour-selected-box small {
+  color: var(--text-muted);
+}
+
+.detour-saved-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.detour-saved-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--hairline);
+}
+
+.detour-saved-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.detour-saved-meta strong {
+  font-size: 0.86rem;
+}
+
+.detour-saved-meta span {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.detour-saved-meta small {
+  font-size: 0.68rem;
+  color: #fde68a;
+}
+
 @media (max-width: 960px) {
   .detour-hud {
     left: 10px;

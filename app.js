@@ -13,6 +13,7 @@ import {
   fitFullLoop,
   focusWaypoint,
   focusHotel,
+  focusCustomStop,
   setBaseLayer,
   toggleFallback,
   toggleHotels,
@@ -39,6 +40,8 @@ import {
   computeLegEtas,
   renderSocEtaModal,
   renderVaultSosModal,
+  renderDetourModal,
+  DETOUR_KIND_META,
   renderBingoModal,
   renderWrappedModal,
   renderRoomQr,
@@ -155,7 +158,20 @@ function createEmptyState() {
     vault: {},
     bingo: {},
     departures: {},
+    customStops: [],
   };
+}
+
+function normalizeCustomStops(raw) {
+  const arr = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : [];
+  return arr
+    .filter((s) => s && typeof s === "object" && typeof s.id === "string" && typeof s.lat === "number" && typeof s.lng === "number")
+    .map((s) => ({
+      ...s,
+      routeCoords: Array.isArray(s.routeCoords)
+        ? s.routeCoords.filter((p) => Array.isArray(p) && typeof p[0] === "number" && typeof p[1] === "number")
+        : [],
+    }));
 }
 
 function normalizeState(parsed) {
@@ -168,6 +184,7 @@ function normalizeState(parsed) {
     bingo: parsed?.bingo && typeof parsed.bingo === "object" ? parsed.bingo : {},
     departures:
       parsed?.departures && typeof parsed.departures === "object" ? parsed.departures : {},
+    customStops: normalizeCustomStops(parsed?.customStops),
   };
 }
 
@@ -478,7 +495,7 @@ function commitChange() {
   saveLocalState();
   updateProgressUI();
   renderNextStopBanner();
-  updateMapState(activeTab, tripState.checks);
+  updateMapState(activeTab, tripState.checks, selectedItemId, tripState.customStops);
   if (firebaseCtx && isOwner) {
     pushToFirebase();
   } else {
@@ -498,7 +515,8 @@ function getTabItemIds(tabId) {
     return [];
   }
   const legs = ROUTE_LEGS[tabId] || [];
-  return legs.flatMap((leg) => leg.waypoints.map((w) => w.id));
+  const customIds = (tripState.customStops || []).filter((s) => s.tabId === tabId).map((s) => s.id);
+  return legs.flatMap((leg) => leg.waypoints.map((w) => w.id)).concat(customIds);
 }
 
 function countCompleted(ids) {
@@ -676,13 +694,57 @@ function renderPreflight() {
   }).join("");
 }
 
+function renderCustomStopCard(stop) {
+  const checked = Boolean(tripState.checks[stop.id]);
+  const selCls = selectedItemId === stop.id ? " selected" : "";
+  const km = DETOUR_KIND_META[stop.kind] || DETOUR_KIND_META.detour;
+  const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+    stop.address || stop.name
+  )}`;
+  const extraPill =
+    typeof stop.extraMi === "number" && stop.extraMi > 0
+      ? `<span class="pill">+${stop.extraMi} mi${stop.extraMin ? ` (+${stop.extraMin}m)` : ""}</span>`
+      : "";
+  return `
+    <article class="wp-card is-detour${checked ? " done" : ""}${selCls}" data-card-id="${escapeHtml(stop.id)}">
+      <div class="wp-header">
+        <label class="check-row" style="flex:1;">
+          <input class="check-input" type="checkbox" data-check-id="${escapeHtml(stop.id)}" ${checked ? "checked" : ""} />
+          <div class="check-body">
+            <p class="check-title">${km.icon} ${escapeHtml(stop.name)}</p>
+            <div class="wp-meta">
+              <span class="pill pill-detour">DETOUR</span>
+              <span class="pill">${escapeHtml(km.short)}</span>
+              ${extraPill}
+            </div>
+            ${stop.address ? `<p class="wp-addr">${escapeHtml(stop.address)}</p>` : ""}
+            ${stop.notes ? `<p class="check-detail">${escapeHtml(stop.notes)}</p>` : ""}
+          </div>
+        </label>
+      </div>
+      <div class="wp-actions" style="margin-top:8px;">
+        <button type="button" class="act-btn act-btn-primary" data-focus-custom="${escapeHtml(stop.id)}">Map</button>
+        ${stop.address ? `<button type="button" class="act-btn" data-copy-address="${escapeHtml(stop.address)}">Copy</button>` : ""}
+        <a class="act-btn" href="${mapsUrl}" target="_blank" rel="noopener noreferrer">Maps ↗</a>
+        <button type="button" class="act-btn act-btn-danger" data-remove-custom="${escapeHtml(stop.id)}">Remove</button>
+      </div>
+    </article>
+  `;
+}
+
 function renderRouteTab(tabId) {
   const legs = ROUTE_LEGS[tabId] || [];
   const etas = computeLegEtas(tripState.departures);
+  const tabCustom = (tripState.customStops || []).filter((s) => s.tabId === tabId);
+  const renderedCustomIds = new Set();
 
   return legs
-    .map((leg) => {
-      const ids = leg.waypoints.map((w) => w.id);
+    .map((leg, legIdx) => {
+      const legWpIds = leg.waypoints.map((w) => w.id);
+      const legCustomIds = tabCustom
+        .filter((s) => legWpIds.includes(s.afterWpId))
+        .map((s) => s.id);
+      const ids = legWpIds.concat(legCustomIds);
       const done = countCompleted(ids);
       const wpHtml = leg.waypoints
         .map((wp) => {
@@ -861,9 +923,24 @@ function renderRouteTab(tabId) {
                 />
               </div>
             </article>
-          `;
+          ` +
+            tabCustom
+              .filter((s) => s.afterWpId === wp.id)
+              .map((s) => {
+                renderedCustomIds.add(s.id);
+                return renderCustomStopCard(s);
+              })
+              .join("");
         })
         .join("");
+
+      const leftoverHtml =
+        legIdx === legs.length - 1
+          ? tabCustom
+              .filter((s) => !renderedCustomIds.has(s.id))
+              .map((s) => renderCustomStopCard(s))
+              .join("")
+          : "";
 
       return `
         <section class="section-card">
@@ -873,11 +950,14 @@ function renderRouteTab(tabId) {
                 <h2 class="section-title">${escapeHtml(formatLegTitle(leg))}</h2>
                 <p class="section-route">${escapeHtml(publicSafeText(leg.route))}</p>
               </div>
-              <span class="section-counter" data-section-ids="${ids.join(",")}">${done} / ${ids.length}</span>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                <button type="button" class="mini-detour-btn" data-open-detour="${escapeHtml(tabId)}">+ Detour</button>
+                <span class="section-counter" data-section-ids="${ids.join(",")}">${done} / ${ids.length}</span>
+              </div>
             </div>
             <p class="section-summary">${escapeHtml(publicSafeText(leg.summary))}</p>
           </div>
-          <div class="card-list">${wpHtml}</div>
+          <div class="card-list">${wpHtml}${leftoverHtml}</div>
         </section>
       `;
     })
@@ -944,7 +1024,7 @@ function renderAll() {
   renderContent();
   updateProgressUI();
   renderNextStopBanner();
-  updateMapState(activeTab, tripState.checks, selectedItemId);
+  updateMapState(activeTab, tripState.checks, selectedItemId, tripState.customStops);
 }
 
 // --- Feature Modal Controller ---
@@ -1099,6 +1179,50 @@ function bindEvents() {
     );
   });
 
+  const openDetourPlanner = (tabHint) => {
+    const defTab = ["outbound", "ski", "return"].includes(tabHint)
+      ? tabHint
+      : ["outbound", "ski", "return"].includes(activeTab)
+      ? activeTab
+      : "outbound";
+    openFeatureModal("Add Detour / Saved Stop", (body) =>
+      renderDetourModal(body, {
+        defaultTab: defTab,
+        customStops: tripState.customStops || [],
+        isOwner,
+        onAddStop: (stopObj) => {
+          if (!Array.isArray(tripState.customStops)) tripState.customStops = [];
+          tripState.customStops.push(stopObj);
+          selectedItemId = stopObj.id;
+          activeTab = stopObj.tabId;
+          commitChange();
+          renderAll();
+          closeFeatureModal();
+          focusCustomStop(stopObj.id);
+          showToast(`Detour saved: ${stopObj.name}`);
+        },
+        onDeleteStop: (stopId) => {
+          tripState.customStops = (tripState.customStops || []).filter((s) => s.id !== stopId);
+          delete tripState.checks[stopId];
+          commitChange();
+          renderAll();
+          showToast("Detour removed");
+          openDetourPlanner(defTab);
+        },
+        onFocusStop: (stopId) => {
+          const st = (tripState.customStops || []).find((s) => s.id === stopId);
+          if (!st) return;
+          selectedItemId = stopId;
+          activeTab = st.tabId;
+          closeFeatureModal();
+          renderAll();
+          focusCustomStop(stopId);
+        },
+      })
+    );
+  };
+  document.getElementById("openDetourBtn")?.addEventListener("click", () => openDetourPlanner());
+
   const openVault = () =>
     openFeatureModal(isOwner ? "Vault & Offline SOS" : "Emergency SOS & Vault (Locked)", (body) =>
       renderVaultSosModal(
@@ -1167,6 +1291,37 @@ function bindEvents() {
     if (e.target.closest("[data-open-login]")) {
       closeFeatureModal();
       openLoginModal();
+      return;
+    }
+
+    const detourTrigger = e.target.closest("[data-open-detour]");
+    if (detourTrigger) {
+      openDetourPlanner(detourTrigger.getAttribute("data-open-detour"));
+      return;
+    }
+
+    const focusCustomBtn = e.target.closest("[data-focus-custom]");
+    if (focusCustomBtn) {
+      const stopId = focusCustomBtn.getAttribute("data-focus-custom");
+      selectedItemId = stopId;
+      document.querySelectorAll(".selected").forEach((el) => el.classList.remove("selected"));
+      const card = document.querySelector(`[data-card-id="${stopId}"]`);
+      if (card) card.classList.add("selected");
+      focusCustomStop(stopId);
+      if (window.innerWidth < 960 && mobileMapState === "collapsed") {
+        setMobileMapState("normal");
+      }
+      return;
+    }
+
+    const removeCustomBtn = e.target.closest("[data-remove-custom]");
+    if (removeCustomBtn) {
+      const stopId = removeCustomBtn.getAttribute("data-remove-custom");
+      tripState.customStops = (tripState.customStops || []).filter((s) => s.id !== stopId);
+      delete tripState.checks[stopId];
+      commitChange();
+      renderAll();
+      showToast("Detour removed");
       return;
     }
 

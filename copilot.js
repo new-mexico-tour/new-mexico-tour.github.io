@@ -819,3 +819,414 @@ export function renderRoomQr(containerEl, tripId) {
     </div>
   `;
 }
+
+// --- 7. Add Detour / Saved Custom Stop with US Address Search (Nominatim + OSRM) ---
+export const DETOUR_KIND_META = {
+  overnight: { icon: "🏠", label: "Overnight / Friend's House", short: "Overnight" },
+  food: { icon: "🍴", label: "Food / Coffee", short: "Food" },
+  scenic: { icon: "🧭", label: "Sightseeing / Scenic", short: "Scenic" },
+  charger: { icon: "⚡", label: "Extra Charger", short: "Charger" },
+  detour: { icon: "📍", label: "Custom Detour", short: "Detour" },
+};
+
+function haversineMi(lat1, lng1, lat2, lng2) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * 3958.8 * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+function perpDistSq(p, a, b) {
+  let x = a[0];
+  let y = a[1];
+  let dx = b[0] - x;
+  let dy = b[1] - y;
+  if (dx !== 0 || dy !== 0) {
+    const t = Math.max(0, Math.min(1, ((p[0] - x) * dx + (p[1] - y) * dy) / (dx * dx + dy * dy)));
+    x += dx * t;
+    y += dy * t;
+  }
+  dx = p[0] - x;
+  dy = p[1] - y;
+  return dx * dx + dy * dy;
+}
+
+function simplifyDP(pts, eps = 0.0005) {
+  if (pts.length <= 2) return pts;
+  const sqEps = eps * eps;
+  const keep = new Uint8Array(pts.length);
+  keep[0] = 1;
+  keep[pts.length - 1] = 1;
+  const stack = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [first, last] = stack.pop();
+    let maxDist = 0;
+    let idx = -1;
+    for (let i = first + 1; i < last; i++) {
+      const d = perpDistSq(pts[i], pts[first], pts[last]);
+      if (d > maxDist) {
+        maxDist = d;
+        idx = i;
+      }
+    }
+    if (maxDist > sqEps && idx !== -1) {
+      keep[idx] = 1;
+      stack.push([first, idx], [idx, last]);
+    }
+  }
+  const out = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (keep[i]) out.push(pts[i]);
+  }
+  return out;
+}
+
+function collectAnchorWaypoints() {
+  const groups = [
+    { tabId: "outbound", label: "Outbound (Austin → Dallas → Santa Fe)" },
+    { tabId: "ski", label: "Ski & Dunes (Santa Fe → White Sands → Carlsbad)" },
+    { tabId: "return", label: "Return (Carlsbad → Austin)" },
+  ];
+  const all = [];
+  for (const g of groups) {
+    const legs = ROUTE_LEGS[g.tabId] || [];
+    const tabWps = [];
+    for (const leg of legs) {
+      for (const wp of leg.waypoints) {
+        if (typeof wp.lat !== "number" || typeof wp.lng !== "number") continue;
+        if (wp.id === "wp-rio-grande-gorge" || wp.id === "wp-canyon-road") continue;
+        tabWps.push({
+          id: wp.id,
+          name: wp.name,
+          lat: wp.lat,
+          lng: wp.lng,
+          tabId: g.tabId,
+          groupLabel: g.label,
+        });
+      }
+    }
+    for (let i = 0; i < tabWps.length; i++) {
+      all.push({ ...tabWps[i], nextWp: i + 1 < tabWps.length ? tabWps[i + 1] : null });
+    }
+  }
+  return { groups, anchors: all };
+}
+
+async function computeDetourOsrm(anchorWp, stopLat, stopLng) {
+  const roundPts = (pts) =>
+    simplifyDP(pts, 0.0005).map(([lat, lng]) => [
+      Math.round(lat * 1e5) / 1e5,
+      Math.round(lng * 1e5) / 1e5,
+    ]);
+
+  try {
+    const wps = anchorWp.nextWp
+      ? [
+          [anchorWp.lat, anchorWp.lng],
+          [stopLat, stopLng],
+          [anchorWp.nextWp.lat, anchorWp.nextWp.lng],
+        ]
+      : [
+          [anchorWp.lat, anchorWp.lng],
+          [stopLat, stopLng],
+        ];
+    const detourStr = wps.map(([lat, lng]) => `${lng.toFixed(5)},${lat.toFixed(5)}`).join(";");
+    const detourResp = await fetch(
+      `https://router.project-osrm.org/route/v1/driving/${detourStr}?overview=full&geometries=geojson`,
+      { signal: AbortSignal.timeout(10000) }
+    );
+    if (!detourResp.ok) throw new Error(`OSRM ${detourResp.status}`);
+    const detourJson = await detourResp.json();
+    const dRoute = detourJson?.routes?.[0];
+    if (!dRoute?.geometry?.coordinates?.length) throw new Error("Empty detour");
+    const routeCoords = roundPts(dRoute.geometry.coordinates.map(([lng, lat]) => [lat, lng]));
+
+    let baseDist = 0;
+    let baseDur = 0;
+    if (anchorWp.nextWp) {
+      const directStr = `${anchorWp.lng.toFixed(5)},${anchorWp.lat.toFixed(5)};${anchorWp.nextWp.lng.toFixed(5)},${anchorWp.nextWp.lat.toFixed(5)}`;
+      const baseResp = await fetch(
+        `https://router.project-osrm.org/route/v1/driving/${directStr}?overview=false`,
+        { signal: AbortSignal.timeout(8000) }
+      );
+      if (baseResp.ok) {
+        const baseJson = await baseResp.json();
+        const bRoute = baseJson?.routes?.[0];
+        if (bRoute) {
+          baseDist = bRoute.distance || 0;
+          baseDur = bRoute.duration || 0;
+        }
+      }
+    }
+
+    const extraMi = Math.max(0, (dRoute.distance - baseDist) / 1609.344);
+    const extraMin = Math.max(0, Math.round((dRoute.duration - baseDur) / 60));
+    return {
+      routeCoords,
+      extraMi: Math.round(extraMi * 10) / 10,
+      extraMin,
+    };
+  } catch {
+    const leg1 = haversineMi(anchorWp.lat, anchorWp.lng, stopLat, stopLng);
+    const leg2 = anchorWp.nextWp
+      ? haversineMi(stopLat, stopLng, anchorWp.nextWp.lat, anchorWp.nextWp.lng)
+      : 0;
+    const direct = anchorWp.nextWp
+      ? haversineMi(anchorWp.lat, anchorWp.lng, anchorWp.nextWp.lat, anchorWp.nextWp.lng)
+      : 0;
+    const extraMi = Math.max(0, (leg1 + leg2 - direct) * 1.15);
+    const coords = [
+      [Math.round(anchorWp.lat * 1e5) / 1e5, Math.round(anchorWp.lng * 1e5) / 1e5],
+      [Math.round(stopLat * 1e5) / 1e5, Math.round(stopLng * 1e5) / 1e5],
+    ];
+    if (anchorWp.nextWp) {
+      coords.push([
+        Math.round(anchorWp.nextWp.lat * 1e5) / 1e5,
+        Math.round(anchorWp.nextWp.lng * 1e5) / 1e5,
+      ]);
+    }
+    return {
+      routeCoords: coords,
+      extraMi: Math.round(extraMi * 10) / 10,
+      extraMin: Math.max(1, Math.round((extraMi / 45) * 60)),
+    };
+  }
+}
+
+export function renderDetourModal(
+  bodyEl,
+  { defaultTab = "outbound", customStops = [], onAddStop, onDeleteStop, onFocusStop, isOwner = false } = {}
+) {
+  const { groups, anchors } = collectAnchorWaypoints();
+  let selectedPlace = null;
+
+  const anchorOptionsHtml = groups
+    .map((g) => {
+      const opts = anchors
+        .filter((a) => a.tabId === g.tabId)
+        .map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`)
+        .join("");
+      return `<optgroup label="${esc(g.label)}">${opts}</optgroup>`;
+    })
+    .join("");
+
+  const kindOptionsHtml = Object.entries(DETOUR_KIND_META)
+    .map(([k, v]) => `<option value="${k}">${v.icon} ${esc(v.label)}</option>`)
+    .join("");
+
+  const savedHtml = customStops.length
+    ? customStops
+        .map((s) => {
+          const km = DETOUR_KIND_META[s.kind] || DETOUR_KIND_META.detour;
+          const extraTxt =
+            typeof s.extraMi === "number" && s.extraMi > 0
+              ? ` · +${s.extraMi} mi${s.extraMin ? ` (+${s.extraMin}m)` : ""}`
+              : "";
+          return `
+            <div class="detour-saved-item">
+              <div class="detour-saved-meta">
+                <strong>${km.icon} ${esc(s.name)}</strong>
+                <span>${esc(s.address || "")}</span>
+                <small>${esc(s.tabId.toUpperCase())}${extraTxt}</small>
+              </div>
+              <div class="sos-actions">
+                <button type="button" class="mini-btn mini-btn-primary" data-modal-focus="${esc(s.id)}">Map</button>
+                <button type="button" class="mini-btn" data-modal-del="${esc(s.id)}">Remove</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("")
+    : `<p class="check-detail" style="margin:0;">No saved detours yet. Search a street address above to add a friend's house, food stop, or custom detour.</p>`;
+
+  bodyEl.innerHTML = `
+    <div class="modal-section" style="padding-top:0;">
+      <p class="check-detail" style="margin:0 0 12px;">
+        ${
+          isOwner
+            ? "Owner Mode: saved privately to your Firebase trip (invisible when logged out)."
+            : "Sample Mode: saved locally in this browser only. Sign in as Owner to sync private addresses to your cloud trip."
+        }
+      </p>
+      <form id="detourSearchForm" class="detour-search-row">
+        <input id="detourSearchInput" class="field-input" type="search" placeholder="Search US address (e.g. 1600 Elm St Dallas TX)" autocomplete="off" />
+        <button id="detourSearchBtn" class="btn btn-primary" type="submit" style="flex:0 0 auto;">Search</button>
+      </form>
+      <div id="detourSearchMsg" class="check-detail" style="margin-top:8px;"></div>
+      <div id="detourResults" class="detour-results"></div>
+    </div>
+
+    <form id="detourSaveForm" class="modal-section">
+      <div id="detourSelectedBox" class="detour-selected-box" hidden></div>
+      <div class="field-group" style="margin-bottom:10px;">
+        <label class="field-label" for="detourNameInput">Stop Label</label>
+        <input id="detourNameInput" class="field-input" type="text" placeholder="e.g. Friend's House — Dallas Overnight" disabled />
+      </div>
+      <div class="calc-grid" style="margin-bottom:10px;">
+        <div class="field-group">
+          <label class="field-label" for="detourKindSel">Stop Type</label>
+          <select id="detourKindSel" class="field-input" disabled>${kindOptionsHtml}</select>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="detourAnchorSel">Insert After</label>
+          <select id="detourAnchorSel" class="field-input" disabled>${anchorOptionsHtml}</select>
+        </div>
+      </div>
+      <div class="field-group" style="margin-bottom:12px;">
+        <label class="field-label" for="detourNotesInput">Notes (optional)</label>
+        <input id="detourNotesInput" class="field-input" type="text" placeholder="Gate code, arrival time, L1/L2 outlet..." disabled />
+      </div>
+      <button id="detourSaveBtn" class="btn btn-primary" type="submit" style="width:100%;" disabled>Save Detour to Plan</button>
+    </form>
+
+    <div class="modal-section">
+      <h3 class="sub-heading">Saved Detours (${customStops.length})</h3>
+      <div class="detour-saved-list">${savedHtml}</div>
+    </div>
+  `;
+
+  const searchForm = bodyEl.querySelector("#detourSearchForm");
+  const searchInput = bodyEl.querySelector("#detourSearchInput");
+  const searchBtn = bodyEl.querySelector("#detourSearchBtn");
+  const searchMsg = bodyEl.querySelector("#detourSearchMsg");
+  const resultsEl = bodyEl.querySelector("#detourResults");
+  const selectedBox = bodyEl.querySelector("#detourSelectedBox");
+  const nameInput = bodyEl.querySelector("#detourNameInput");
+  const kindSel = bodyEl.querySelector("#detourKindSel");
+  const anchorSel = bodyEl.querySelector("#detourAnchorSel");
+  const notesInput = bodyEl.querySelector("#detourNotesInput");
+  const saveBtn = bodyEl.querySelector("#detourSaveBtn");
+  const saveForm = bodyEl.querySelector("#detourSaveForm");
+
+  const defaultAnchor = anchors.find((a) => a.tabId === defaultTab);
+  if (defaultAnchor) anchorSel.value = defaultAnchor.id;
+
+  function enableDetails(place) {
+    selectedPlace = place;
+    selectedBox.hidden = false;
+    selectedBox.innerHTML = `<strong>Selected:</strong> ${esc(place.address)} <small>(${place.lat.toFixed(4)}, ${place.lng.toFixed(4)})</small>`;
+    nameInput.disabled = false;
+    kindSel.disabled = false;
+    anchorSel.disabled = false;
+    notesInput.disabled = false;
+    saveBtn.disabled = false;
+
+    if (!nameInput.value.trim()) {
+      nameInput.value = place.shortTitle || "";
+    }
+
+    // Auto-select nearest route waypoint (e.g., Dallas address -> Dallas stop)
+    let best = null;
+    let bestDist = Infinity;
+    for (const a of anchors) {
+      const d = haversineMi(place.lat, place.lng, a.lat, a.lng);
+      if (d < bestDist) {
+        bestDist = d;
+        best = a;
+      }
+    }
+    if (best) anchorSel.value = best.id;
+  }
+
+  searchForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = searchInput.value.trim();
+    if (!q) return;
+    searchBtn.disabled = true;
+    searchBtn.textContent = "…";
+    searchMsg.textContent = "Searching US addresses…";
+    resultsEl.innerHTML = "";
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&countrycodes=us&limit=5&q=${encodeURIComponent(q)}`;
+      const resp = await fetch(url, { signal: AbortSignal.timeout(10000) });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const list = await resp.json();
+      if (!Array.isArray(list) || !list.length) {
+        searchMsg.textContent = "No US addresses found — try including city & state.";
+        return;
+      }
+      searchMsg.textContent = `Tap an address below (${list.length} match${list.length === 1 ? "" : "es"}):`;
+      resultsEl.innerHTML = list
+        .map((item, idx) => {
+          const disp = item.display_name || "";
+          const parts = disp.split(",").map((p) => p.trim());
+          const shortTitle = parts.slice(0, 2).join(", ");
+          return `
+            <button type="button" class="detour-result-item" data-res-idx="${idx}">
+              <strong>${esc(shortTitle)}</strong>
+              <span>${esc(disp)}</span>
+            </button>
+          `;
+        })
+        .join("");
+      resultsEl.querySelectorAll("[data-res-idx]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.getAttribute("data-res-idx"));
+          const chosen = list[idx];
+          if (!chosen) return;
+          const disp = chosen.display_name || "";
+          const parts = disp.split(",").map((p) => p.trim());
+          enableDetails({
+            lat: Number(chosen.lat),
+            lng: Number(chosen.lon),
+            address: disp,
+            shortTitle: parts.slice(0, 2).join(", "),
+          });
+          resultsEl.querySelectorAll(".detour-result-item").forEach((b) => b.classList.remove("selected"));
+          btn.classList.add("selected");
+        });
+      });
+    } catch {
+      searchMsg.textContent = "Address search failed — check internet connection and try again.";
+    } finally {
+      searchBtn.disabled = false;
+      searchBtn.textContent = "Search";
+    }
+  });
+
+  saveForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!selectedPlace) return;
+    const anchorWp = anchors.find((a) => a.id === anchorSel.value);
+    if (!anchorWp) return;
+
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Calculating road route…";
+    const { routeCoords, extraMi, extraMin } = await computeDetourOsrm(
+      anchorWp,
+      selectedPlace.lat,
+      selectedPlace.lng
+    );
+
+    const stopObj = {
+      id: `custom-${Date.now()}`,
+      name: nameInput.value.trim() || selectedPlace.shortTitle || "Saved Detour",
+      address: selectedPlace.address,
+      lat: Math.round(selectedPlace.lat * 1e5) / 1e5,
+      lng: Math.round(selectedPlace.lng * 1e5) / 1e5,
+      kind: kindSel.value || "detour",
+      tabId: anchorWp.tabId,
+      afterWpId: anchorWp.id,
+      notes: notesInput.value.trim(),
+      extraMi,
+      extraMin,
+      routeCoords,
+      createdAt: Date.now(),
+    };
+    if (typeof onAddStop === "function") onAddStop(stopObj);
+  });
+
+  bodyEl.querySelectorAll("[data-modal-focus]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (typeof onFocusStop === "function") onFocusStop(btn.getAttribute("data-modal-focus"));
+    });
+  });
+  bodyEl.querySelectorAll("[data-modal-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (typeof onDeleteStop === "function") onDeleteStop(btn.getAttribute("data-modal-del"));
+    });
+  });
+}
