@@ -2605,6 +2605,17 @@ a {
   font-weight: 600;
 }
 
+.hud-range-via {
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 7px;
+  padding: 4px 8px;
+}
+
 .hud-range-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -35,6 +35,7 @@ let rangeGroup = null;
 let gpsMarker = null;
 let autoFollow = true;
 let hasCenteredOnCar = false;
+let rangeOverlayActive = false;
 let lastDetourFetchAt = 0;
 let lastDetourPos = null;
 let detourAbort = null;
@@ -1036,6 +1037,7 @@ function drawDetourPolyline(coords) {
 }
 
 async function updateDetourGuidance(lat, lng) {
+  if (rangeOverlayActive) return;
   const nearest = findNearestRoutePoint(lat, lng);
   if (!nearest) return;
   if (nearest.distMi <= 0.15) {
@@ -1196,13 +1198,16 @@ function splitRouteByDistance(coords, safeMi, maxMi) {
 }
 
 export function clearRangeOverlay() {
+  rangeOverlayActive = false;
   if (rangeGroup) rangeGroup.clearLayers();
 }
 
 export function updateRangeOverlay(data) {
   if (!map || !window.L || !rangeGroup) return;
   rangeGroup.clearLayers();
-  if (!data || !data.enabled || typeof data.lat !== "number" || typeof data.lng !== "number") return;
+  rangeOverlayActive = Boolean(data && data.enabled && typeof data.lat === "number" && typeof data.lng === "number");
+  if (!rangeOverlayActive) return;
+  clearDetourRoute();
 
   const L = window.L;
   const MI_TO_M = 1609.344;
@@ -1286,13 +1291,22 @@ export function updateRangeOverlay(data) {
   }
 }
 
-export function fitRangeView(lat, lng, destLat, destLng) {
+export function fitRangeView(pointsOrLat, lng, destLat, destLng) {
   if (!map || !window.L) return;
   autoFollow = false;
-  const bounds = window.L.latLngBounds([
-    [lat, lng],
-    [destLat, destLng],
-  ]);
+  let pts;
+  if (Array.isArray(pointsOrLat)) {
+    pts = pointsOrLat.filter(
+      (p) => Array.isArray(p) && typeof p[0] === "number" && typeof p[1] === "number"
+    );
+  } else {
+    pts = [
+      [pointsOrLat, lng],
+      [destLat, destLng],
+    ];
+  }
+  if (pts.length < 2) return;
+  const bounds = window.L.latLngBounds(pts);
   map.fitBounds(bounds, { padding: [54, 54], maxZoom: 11 });
 }
 

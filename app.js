@@ -500,6 +500,7 @@ function commitChange() {
   updateProgressUI();
   renderNextStopBanner();
   updateMapState(activeTab, tripState.checks, selectedItemId, tripState.customStops);
+  renderLiveCarBar();
   if (firebaseCtx && isOwner) {
     pushToFirebase();
   } else {
@@ -1036,6 +1037,7 @@ function renderAll() {
   updateProgressUI();
   renderNextStopBanner();
   updateMapState(activeTab, tripState.checks, selectedItemId, tripState.customStops);
+  renderLiveCarBar();
 }
 
 // --- Feature Modal Controller ---
@@ -1755,7 +1757,7 @@ initTelemetry({
   getCustomStops: () => tripState.customStops || [],
   getNextWaypoint: getNextUncheckedWaypoint,
   onRangeOverlay: (data) => updateRangeOverlay(data),
-  onFitRange: (aLat, aLng, bLat, bLng) => fitRangeView(aLat, aLng, bLat, bLng),
+  onFitRange: (pts) => fitRangeView(pts),
   onStatus: (msg) => {
     const el = document.getElementById("tmStatusLine");
     if (el) el.textContent = msg;

@@ -125,8 +125,15 @@ function setStatus(msg) {
   if (typeof hooks.onStatus === "function") hooks.onStatus(msg);
 }
 
+let listenersBound = false;
+
 export function initTelemetry(callbacks = {}) {
   hooks = { ...hooks, ...callbacks };
+  if (listenersBound) {
+    renderLiveCarBar();
+    return;
+  }
+  listenersBound = true;
   document.addEventListener("click", (e) => {
     if (e.target.closest("#lcbHudToggle")) {
       hudExpanded = !hudExpanded;
@@ -148,7 +155,15 @@ export function initTelemetry(callbacks = {}) {
           renderLiveCarBar();
         }
         if (typeof hooks.onFitRange === "function") {
-          hooks.onFitRange(live.lat, live.lng, dest.lat, dest.lng);
+          const checks = typeof hooks.getChecks === "function" ? hooks.getChecks() || {} : {};
+          const custom = typeof hooks.getCustomStops === "function" ? hooks.getCustomStops() || [] : [];
+          const viaStops = getViaDetoursForDestination(dest.id, checks, custom);
+          const pts = [
+            [live.lat, live.lng],
+            ...viaStops.map((s) => [s.lat, s.lng]),
+            [dest.lat, dest.lng],
+          ];
+          hooks.onFitRange(pts);
         }
       }
     }
@@ -166,7 +181,15 @@ export function initTelemetry(callbacks = {}) {
         typeof live.lng === "number" &&
         typeof hooks.onFitRange === "function"
       ) {
-        hooks.onFitRange(live.lat, live.lng, dest.lat, dest.lng);
+        const checks = typeof hooks.getChecks === "function" ? hooks.getChecks() || {} : {};
+        const custom = typeof hooks.getCustomStops === "function" ? hooks.getCustomStops() || [] : [];
+        const viaStops = getViaDetoursForDestination(dest.id, checks, custom);
+        const pts = [
+          [live.lat, live.lng],
+          ...viaStops.map((s) => [s.lat, s.lng]),
+          [dest.lat, dest.lng],
+        ];
+        hooks.onFitRange(pts);
       }
     }
   });
@@ -684,22 +707,96 @@ export function computeRangeEstimate({
   };
 }
 
+export function buildOrderedPlanStops(customStops = []) {
+  const customList = Array.isArray(customStops) ? customStops : [];
+  const ordered = [];
+  for (const tabId of ["outbound", "ski", "return"]) {
+    const tabCustom = customList.filter(
+      (s) => s && s.tabId === tabId && typeof s.lat === "number" && typeof s.lng === "number"
+    );
+    const placed = new Set();
+    for (const leg of ROUTE_LEGS[tabId] || []) {
+      for (const wp of leg.waypoints) {
+        if (typeof wp.lat !== "number" || typeof wp.lng !== "number") continue;
+        ordered.push({
+          id: wp.id,
+          name: wp.name,
+          lat: wp.lat,
+          lng: wp.lng,
+          elevFt: typeof wp.elevFt === "number" ? wp.elevFt : null,
+          tabId,
+          isCustom: false,
+        });
+        for (const cs of tabCustom) {
+          if (cs.afterWpId === wp.id && !placed.has(cs.id)) {
+            placed.add(cs.id);
+            ordered.push({
+              id: cs.id,
+              name: cs.name,
+              lat: cs.lat,
+              lng: cs.lng,
+              elevFt: null,
+              tabId,
+              afterWpId: cs.afterWpId,
+              isCustom: true,
+            });
+          }
+        }
+      }
+    }
+    for (const cs of tabCustom) {
+      if (!placed.has(cs.id)) {
+        placed.add(cs.id);
+        ordered.push({
+          id: cs.id,
+          name: cs.name,
+          lat: cs.lat,
+          lng: cs.lng,
+          elevFt: null,
+          tabId,
+          afterWpId: cs.afterWpId,
+          isCustom: true,
+        });
+      }
+    }
+  }
+  return ordered;
+}
+
+export function getViaDetoursForDestination(destId, checks = {}, customStops = []) {
+  if (!destId) return [];
+  const ordered = buildOrderedPlanStops(customStops);
+  const destIdx = ordered.findIndex((s) => s.id === destId);
+  if (destIdx <= 0) return [];
+  let lastCheckedIdx = -1;
+  for (let i = 0; i < ordered.length; i++) {
+    if (checks && checks[ordered[i].id]) lastCheckedIdx = i;
+  }
+  const via = [];
+  for (let i = Math.max(0, lastCheckedIdx + 1); i < destIdx; i++) {
+    if (ordered[i].isCustom && !(checks && checks[ordered[i].id])) {
+      via.push(ordered[i]);
+      if (via.length >= 6) break;
+    }
+  }
+  return via;
+}
+
 function getRangeDestinations() {
   const custom = typeof hooks.getCustomStops === "function" ? hooks.getCustomStops() || [] : [];
+  const orderedCustom = buildOrderedPlanStops(custom).filter((s) => s.isCustom);
   const groups = [];
-  if (custom.length) {
+  if (orderedCustom.length) {
     groups.push({
       label: "Saved Detours",
-      items: custom
-        .filter((s) => typeof s.lat === "number" && typeof s.lng === "number")
-        .map((s) => ({
-          id: s.id,
-          name: `★ ${s.name}`,
-          lat: s.lat,
-          lng: s.lng,
-          elevFt: null,
-          isCustom: true,
-        })),
+      items: orderedCustom.map((s) => ({
+        id: s.id,
+        name: `★ ${s.name}`,
+        lat: s.lat,
+        lng: s.lng,
+        elevFt: null,
+        isCustom: true,
+      })),
     });
   }
   const legLabels = {
@@ -750,10 +847,13 @@ function formatDurationMin(mins) {
   return rem ? `${h}h ${rem}m` : `${h}h`;
 }
 
-function fetchRangeRouteIfNeeded(cacheKey, oLat, oLng, dLat, dLng) {
-  if (rangeRouteCache.has(cacheKey) || rangeFetchKey === cacheKey) return;
+function fetchRangeRouteIfNeeded(cacheKey, waypoints) {
+  if (rangeRouteCache.has(cacheKey) || rangeFetchKey === cacheKey || !Array.isArray(waypoints) || waypoints.length < 2) {
+    return;
+  }
   rangeFetchKey = cacheKey;
-  const url = `https://router.project-osrm.org/route/v1/driving/${oLng.toFixed(5)},${oLat.toFixed(5)};${dLng.toFixed(5)},${dLat.toFixed(5)}?overview=full&geometries=geojson`;
+  const coordStr = waypoints.map((p) => `${p.lng.toFixed(5)},${p.lat.toFixed(5)}`).join(";");
+  const url = `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson`;
   fetch(url, { signal: AbortSignal.timeout(8000) })
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
@@ -794,21 +894,25 @@ function computeLiveRangePanel() {
   }
   if (selectedRangeDestId !== dest.id) selectedRangeDestId = dest.id;
 
-  const cacheKey = `${live.lat.toFixed(2)},${live.lng.toFixed(2)}->${dest.id}`;
+  const checks = typeof hooks.getChecks === "function" ? hooks.getChecks() || {} : {};
+  const custom = typeof hooks.getCustomStops === "function" ? hooks.getCustomStops() || [] : [];
+  const viaStops = getViaDetoursForDestination(dest.id, checks, custom);
+  const waypoints = [{ lat: live.lat, lng: live.lng }, ...viaStops, dest];
+  const viaKey = viaStops.map((s) => s.id).join(",");
+
+  const cacheKey = `${live.lat.toFixed(2)},${live.lng.toFixed(2)}->${viaKey}->${dest.id}`;
   const cached = rangeRouteCache.get(cacheKey);
   if (!cached && (hudExpanded || rangeOverlayPinned)) {
-    fetchRangeRouteIfNeeded(cacheKey, live.lat, live.lng, dest.lat, dest.lng);
+    fetchRangeRouteIfNeeded(cacheKey, waypoints);
   }
 
-  const airMi = milesBetween(live.lat, live.lng, dest.lat, dest.lng);
+  let airMi = 0;
+  for (let i = 1; i < waypoints.length; i++) {
+    airMi += milesBetween(waypoints[i - 1].lat, waypoints[i - 1].lng, waypoints[i].lat, waypoints[i].lng);
+  }
   const distMi = cached ? cached.distMi : airMi * 1.16;
   const durMin = cached ? cached.durMin : Math.max(1, Math.round((distMi / 65) * 60));
-  const routeCoords = cached
-    ? cached.coords
-    : [
-        [live.lat, live.lng],
-        [dest.lat, dest.lng],
-      ];
+  const routeCoords = cached ? cached.coords : waypoints.map((p) => [p.lat, p.lng]);
 
   const est = computeRangeEstimate({
     soc: live.soc,
@@ -828,6 +932,7 @@ function computeLiveRangePanel() {
       maxReachMi: est.maxReachMi,
       whPerMi: est.whPerMi,
       dest,
+      viaStops,
       routeCoords,
       distMi,
       durMin,
@@ -855,6 +960,10 @@ function computeLiveRangePanel() {
       ? `Need +${est.needChargePct}%`
       : `Short ${Math.round(distMi - est.maxReachMi)} mi`;
 
+  const viaHtml = viaStops.length
+    ? `<div class="hud-range-via">↪ Via ${viaStops.length} detour${viaStops.length > 1 ? "s" : ""}: ${esc(viaStops.map((s) => s.name).join(" → "))}</div>`
+    : "";
+
   return `
     <div class="hud-range-box">
       <div class="hud-range-top">
@@ -865,6 +974,7 @@ function computeLiveRangePanel() {
         </div>
       </div>
       <select id="hudRangeDest" class="hud-range-select" aria-label="Select destination for range calculation">${optionsHtml}</select>
+      ${viaHtml}
       <div class="hud-range-grid">
         <div class="hud-range-cell">
           <span>DISTANCE</span>
