@@ -3325,7 +3325,9 @@ a {
   justify-content: center;
 }
 
-.side-panel-handle,
-.panel-edge-swipe {
-  display: none;
+@media (max-width: 959px) {
+  .side-panel-handle,
+  .panel-edge-swipe {
+    display: none;
+  }
 }
