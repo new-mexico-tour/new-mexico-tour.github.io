@@ -257,6 +257,10 @@ function buildWaypointPopup(wp) {
   const targetBadge = wp.targetSoc
     ? `<span class="tpop-pill tpop-soc">Target ${esc(wp.targetSoc)}</span>`
     : "";
+  const chargeCls = wp.chargeTier === "full" ? "100" : wp.chargeTier === "climb90" ? "90" : "80";
+  const chargeBadge = wp.chargeFlag
+    ? `<span class="tpop-pill tpop-charge-${chargeCls}">${esc(wp.chargeFlag)}</span>`
+    : "";
   const elevBadge =
     typeof wp.elevFt === "number"
       ? `<span class="tpop-pill">${wp.elevFt.toLocaleString()} ft</span>`
@@ -267,6 +271,7 @@ function buildWaypointPopup(wp) {
       <div class="tpop-pills">
         <span class="tpop-pill tpop-power">${esc(wp.power)}</span>
         ${targetBadge}
+        ${chargeBadge}
         ${elevBadge}
       </div>
       ${buildDistStrip(wp)}
@@ -586,6 +591,7 @@ function renderRoutesAndMarkers() {
           <div class="tpop-title">${esc(stop.name)}</div>
           <div class="tpop-pills">
             <span class="tpop-pill tpop-detour">${esc(meta.label)}</span>
+            ${stop.chargeFlag ? `<span class="tpop-pill tpop-charge-${stop.chargeTier === "full" ? "100" : stop.chargeTier === "climb90" ? "90" : "80"}">${esc(stop.chargeFlag)}</span>` : ""}
             ${extraPill}
           </div>
           ${stop.address ? `<div class="tpop-addr">${esc(stop.address)}</div>` : ""}
@@ -752,6 +758,7 @@ export function initMap(containerId, { onSelect } = {}) {
           <div class="tpop-title">${esc(stop.name)}</div>
           <div class="tpop-pills">
             <span class="tpop-pill tpop-detour">${esc(meta.label)}</span>
+            ${stop.chargeFlag ? `<span class="tpop-pill tpop-charge-${stop.chargeTier === "full" ? "100" : stop.chargeTier === "climb90" ? "90" : "80"}">${esc(stop.chargeFlag)}</span>` : ""}
             ${extraPill}
           </div>
           ${stop.address ? `<div class="tpop-addr">${esc(stop.address)}</div>` : ""}

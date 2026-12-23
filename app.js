@@ -831,6 +831,12 @@ function renderPreflight() {
   }).join("");
 }
 
+function chargeFlagPill(tier, label) {
+  if (!label) return "";
+  const cls = tier === "full" ? "100" : tier === "climb90" ? "90" : "80";
+  return `<span class="pill pill-charge-${cls}">${escapeHtml(label)}</span>`;
+}
+
 function renderCustomStopCard(stop) {
   const checked = Boolean(tripState.checks[stop.id]);
   const selCls = selectedItemId === stop.id ? " selected" : "";
@@ -852,6 +858,7 @@ function renderCustomStopCard(stop) {
             <div class="wp-meta">
               <span class="pill pill-detour">DETOUR</span>
               <span class="pill">${escapeHtml(km.short)}</span>
+              ${chargeFlagPill(stop.chargeTier, stop.chargeFlag)}
               ${extraPill}
             </div>
             ${stop.address ? `<p class="wp-addr">${escapeHtml(stop.address)}</p>` : ""}
@@ -973,6 +980,7 @@ function renderRouteTab(tabId) {
                       <span class="pill pill-power">${escapeHtml(wp.power)}</span>
                       <span class="pill">${escapeHtml(wp.distance)}</span>
                       ${wp.targetSoc ? `<span class="pill pill-soc">Target ${escapeHtml(wp.targetSoc)}</span>` : ""}
+                      ${chargeFlagPill(wp.chargeTier, wp.chargeFlag)}
                       ${etas[wp.id] ? `<span class="pill eta-pill">ETA ${escapeHtml(etas[wp.id])}</span>` : ""}
                       ${typeof wp.elevFt === "number" ? `<span class="pill">${wp.elevFt.toLocaleString()} ft</span>` : ""}
                       ${wp.badge ? `<span class="pill ${badgeCls}">${escapeHtml(wp.badge)}</span>` : ""}

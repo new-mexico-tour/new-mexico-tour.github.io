@@ -832,6 +832,30 @@ a {
   color: #6ee7b7;
 }
 
+.pill-charge-80,
+.tpop-charge-80 {
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
+  font-weight: 700;
+}
+
+.pill-charge-90,
+.tpop-charge-90 {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.6);
+  color: #fde68a;
+  font-weight: 700;
+}
+
+.pill-charge-100,
+.tpop-charge-100 {
+  background: rgba(239, 68, 68, 0.2);
+  border: 1px solid rgba(248, 113, 113, 0.65);
+  color: #fecaca;
+  font-weight: 700;
+}
+
 /* --- Checkpoint Distance Telemetry Bar --- */
 .wp-dist-bar {
   margin-top: 10px;
