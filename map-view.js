@@ -1050,15 +1050,12 @@ function drawDetourPolyline(coords) {
 async function updateDetourGuidance(lat, lng) {
   if (rangeOverlayActive) return;
   const startWp = ROUTE_LEGS.outbound?.[0]?.waypoints?.[0];
-  if (
+  const atStart = Boolean(
     startWp &&
-    typeof startWp.lat === "number" &&
-    typeof startWp.lng === "number" &&
-    haversineMi(lat, lng, startWp.lat, startWp.lng) <= 0.5
-  ) {
-    clearDetourRoute();
-    return;
-  }
+      typeof startWp.lat === "number" &&
+      typeof startWp.lng === "number" &&
+      haversineMi(lat, lng, startWp.lat, startWp.lng) <= 0.5
+  );
   const nearest = findNearestRoutePoint(lat, lng);
   if (!nearest) return;
   if (nearest.distMi <= 0.15) {
@@ -1091,7 +1088,11 @@ async function updateDetourGuidance(lat, lng) {
     drawDetourPolyline(coords);
     const distMi = route.distance / 1609.344;
     const minEta = Math.max(1, Math.round(route.duration / 60));
-    setDetourHud(`↪ Detour · ${distMi.toFixed(1)} mi (${minEta} min) back to route`);
+    setDetourHud(
+      atStart
+        ? `↪ To route · ${distMi.toFixed(1)} mi (${minEta} min)`
+        : `↪ Detour · ${distMi.toFixed(1)} mi (${minEta} min) back to route`
+    );
   } catch (err) {
     if (err?.name === "AbortError" || detourAbort !== ctrl) return;
     // Offline fallback: draw direct dashed amber guide back to nearest route point
@@ -1099,7 +1100,11 @@ async function updateDetourGuidance(lat, lng) {
       [lat, lng],
       [nearest.lat, nearest.lng],
     ]);
-    setDetourHud(`↪ Detour · ${nearest.distMi.toFixed(1)} mi back to route`);
+    setDetourHud(
+      atStart
+        ? `↪ To route · ${nearest.distMi.toFixed(1)} mi`
+        : `↪ Detour · ${nearest.distMi.toFixed(1)} mi back to route`
+    );
   }
 }
 
