@@ -10,7 +10,7 @@ const CONFIG_KEY = "modelx_tm_telemetry_cfg_v1";
 const DEFAULT_CONFIG = {
   mode: "firebase",
   autoCheckoff: true,
-  geofenceMi: 2.0,
+  geofenceMi: 3.0,
 };
 
 let cfg = loadTelemetryConfig();
@@ -30,6 +30,7 @@ let hooks = {
   onAutoDepart: null,
   onStatus: null,
   getChecks: () => ({}),
+  getCustomStops: () => [],
   getNextWaypoint: () => null,
 };
 
@@ -73,7 +74,7 @@ export function loadTelemetryConfig() {
     return {
       mode,
       autoCheckoff: parsed?.autoCheckoff !== undefined ? Boolean(parsed.autoCheckoff) : true,
-      geofenceMi: Math.max(0.2, Math.min(20, Number(parsed?.geofenceMi) || 2.0)),
+      geofenceMi: Math.max(0.2, Math.min(20, Number(parsed?.geofenceMi) || 3.0)),
     };
   } catch {
     return { ...DEFAULT_CONFIG };
@@ -83,7 +84,7 @@ export function loadTelemetryConfig() {
 export function saveTelemetryConfig(next) {
   cfg = {
     mode: next?.mode === "off" ? "off" : "firebase",
-    geofenceMi: Math.max(0.2, Math.min(20, Number(next?.geofenceMi) || 2.0)),
+    geofenceMi: Math.max(0.2, Math.min(20, Number(next?.geofenceMi) || 3.0)),
     autoCheckoff: Boolean(next?.autoCheckoff),
   };
   try {
@@ -202,6 +203,174 @@ function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+function segmentProgress(lat, lng, a, b) {
+  const cosLat = Math.cos((((a.lat + b.lat) / 2) * Math.PI) / 180);
+  const scaleX = 69.172 * cosLat;
+  const scaleY = 69.0;
+  const ax = 0;
+  const ay = 0;
+  const bx = (b.lng - a.lng) * scaleX;
+  const by = (b.lat - a.lat) * scaleY;
+  const px = (lng - a.lng) * scaleX;
+  const py = (lat - a.lat) * scaleY;
+  const lenSq = bx * bx + by * by;
+  const t = lenSq > 0 ? (px * bx + py * by) / lenSq : 0;
+  const cx = ax + Math.max(0, Math.min(1, t)) * bx;
+  const cy = ay + Math.max(0, Math.min(1, t)) * by;
+  const perpMi = Math.hypot(px - cx, py - cy);
+  const distFromA = milesBetween(lat, lng, a.lat, a.lng);
+  const distToB = milesBetween(lat, lng, b.lat, b.lng);
+  const distAB = milesBetween(a.lat, a.lng, b.lat, b.lng);
+  return { t, perpMi, distFromA, distToB, distAB };
+}
+
+const DEPART_TARGET_IDS = {
+  "wp-depart-austin": "wp-waco",
+  "wp-depart-dallas": "wp-wichita-falls",
+  "wp-sat-depart": "wp-socorro",
+};
+
+/**
+ * Pure route-progress auto-checkoff evaluator.
+ * Handles practical departure detection (e.g. Georgetown -> Depart Austin),
+ * metro/park/charger radii, duplicate-city guards, custom detours, and finish guards.
+ */
+export function evaluateAutoCheckoffs(sample, checks = {}, customStops = [], baseRadiusMi = 3.0) {
+  if (!sample || typeof sample.lat !== "number" || typeof sample.lng !== "number") {
+    return [];
+  }
+  const lat = sample.lat;
+  const lng = sample.lng;
+  const parkedAtHome = Boolean(
+    sample.atHome && sample.state !== "driving" && (Number(sample.speedMph) || 0) < 10
+  );
+  const scRadius = Math.max(Number(baseRadiusMi) || 3.0, 3.0);
+  const allWps = getAllRouteWaypoints();
+  const wpById = new Map(allWps.map((w) => [w.id, w]));
+  const stateChecks = { ...(checks || {}) };
+  const hits = [];
+
+  // 1. Saved custom detours (e.g. friend's house in Irving)
+  const customList = Array.isArray(customStops) ? customStops : [];
+  for (const stop of customList) {
+    if (!stop || !stop.id || stateChecks[stop.id]) continue;
+    if (typeof stop.lat !== "number" || typeof stop.lng !== "number") continue;
+    const dist = milesBetween(lat, lng, stop.lat, stop.lng);
+    if (dist <= 0.75) {
+      hits.push({
+        wp: { ...stop, isCustom: true },
+        distMi: dist,
+        reason: "custom",
+      });
+      stateChecks[stop.id] = true;
+      // Arriving at a saved overnight detour anchored to Dallas also satisfies Arrive NW Dallas
+      if (stop.kind === "overnight" && stop.afterWpId === "wp-arrive-dallas" && !stateChecks["wp-arrive-dallas"]) {
+        const dallasWp = wpById.get("wp-arrive-dallas");
+        if (dallasWp) {
+          hits.push({
+            wp: dallasWp,
+            distMi: milesBetween(lat, lng, dallasWp.lat, dallasWp.lng),
+            reason: "detour-anchor",
+          });
+          stateChecks["wp-arrive-dallas"] = true;
+        }
+      }
+    }
+  }
+
+  // 2. Route waypoints (two passes so chained prerequisites like custom->Dallas resolve cleanly)
+  for (const wp of allWps) {
+    if (stateChecks[wp.id]) continue;
+    const dist = milesBetween(lat, lng, wp.lat, wp.lng);
+
+    // Rule A: Departure / Start checkpoints trigger once leaving metro toward the next stop
+    if (wp.kind === "start") {
+      if (parkedAtHome) continue;
+      const nextId = DEPART_TARGET_IDS[wp.id];
+      const nextWp = nextId ? wpById.get(nextId) : null;
+      if (!nextWp) continue;
+      const prog = segmentProgress(lat, lng, wp, nextWp);
+      if (wp.id === "wp-depart-dallas") {
+        const okPrereq =
+          Boolean(stateChecks["wp-arrive-dallas"]) ||
+          (prog.distFromA >= 16 && prog.perpMi <= 18);
+        if (!okPrereq) continue;
+      } else if (wp.id === "wp-sat-depart") {
+        const okPrereq = Boolean(
+          stateChecks["wp-santa-fe-out"] || stateChecks["wp-fri-climb"] || stateChecks["wp-fri-evening"]
+        );
+        if (!okPrereq) continue;
+      }
+      if (
+        prog.distFromA >= 15 &&
+        prog.t >= 0.14 &&
+        prog.t <= 1.05 &&
+        prog.perpMi <= 20 &&
+        prog.distToB < prog.distAB - 10
+      ) {
+        hits.push({ wp, distMi: prog.distFromA, reason: "departed" });
+        stateChecks[wp.id] = true;
+      }
+      continue;
+    }
+
+    // Rule B: Finish checkpoint (never fire on Day 1 leaving Austin)
+    if (wp.kind === "finish") {
+      const returnStarted = Boolean(
+        stateChecks["wp-fredericksburg"] ||
+          stateChecks["wp-junction"] ||
+          stateChecks["wp-ozona"] ||
+          stateChecks["wp-fort-stockton"]
+      );
+      if (!returnStarted) continue;
+      if (dist <= 15 || sample.atHome === true) {
+        hits.push({ wp, distMi: dist, reason: "arrived" });
+        stateChecks[wp.id] = true;
+      }
+      continue;
+    }
+
+    // Rule C: Duplicate-location sequential guards
+    if (wp.id === "wp-alamogordo-out" && !stateChecks["wp-white-sands"]) continue;
+    if (wp.id === "wp-fri-evening" && !(stateChecks["wp-fri-climb"] || stateChecks["wp-canyon-road"])) continue;
+    if (wp.id === "wp-canyon-road" && !stateChecks["wp-santa-fe-out"] && dist > 1.2) continue;
+
+    // Rule D: Practical arrival radii by waypoint type
+    if (wp.id === "wp-arrive-dallas") {
+      const okPrereq = Boolean(stateChecks["wp-depart-austin"] || stateChecks["wp-waco"]);
+      if (dist <= 12 && (okPrereq || dist <= 8)) {
+        hits.push({ wp, distMi: dist, reason: "arrived" });
+        stateChecks[wp.id] = true;
+      }
+    } else if (wp.kind === "overnight") {
+      const okPrereq = Boolean(stateChecks["wp-alamogordo-out"] || stateChecks["wp-white-sands"]);
+      if (dist <= 6 && (okPrereq || dist <= 4)) {
+        hits.push({ wp, distMi: dist, reason: "arrived" });
+        stateChecks[wp.id] = true;
+      }
+    } else if (wp.kind === "park") {
+      if (wp.id === "wp-carlsbad-caverns" && !stateChecks["wp-carlsbad-arrive"] && dist > 3) continue;
+      if (dist <= 5) {
+        hits.push({ wp, distMi: dist, reason: "arrived" });
+        stateChecks[wp.id] = true;
+      }
+    } else if (wp.kind === "scenic") {
+      const r = wp.id === "wp-canyon-road" ? 1.5 : 4.0;
+      if (dist <= r) {
+        hits.push({ wp, distMi: dist, reason: "arrived" });
+        stateChecks[wp.id] = true;
+      }
+    } else if (wp.kind === "supercharger") {
+      if (dist <= scRadius) {
+        hits.push({ wp, distMi: dist, reason: "arrived" });
+        stateChecks[wp.id] = true;
+      }
+    }
+  }
+
+  return hits;
+}
+
 function processSample(sample) {
   if (!sample || typeof sample !== "object") return;
   if (!ownerMode) return;
@@ -307,19 +476,16 @@ function processSample(sample) {
 
   if (cfg.autoCheckoff && typeof live.lat === "number" && typeof live.lng === "number") {
     const checks = hooks.getChecks() || {};
-    const radius = Number(cfg.geofenceMi) || 2.0;
+    const customStops = typeof hooks.getCustomStops === "function" ? hooks.getCustomStops() || [] : [];
+    const radius = Number(cfg.geofenceMi) || 3.0;
+    const hits = evaluateAutoCheckoffs(live, checks, customStops, radius);
 
-    for (const wp of getAllRouteWaypoints()) {
-      if (checks[wp.id]) continue;
-      const dist = milesBetween(live.lat, live.lng, wp.lat, wp.lng);
-      if (dist <= radius) {
-        if (typeof hooks.onAutoArrive === "function") {
-          hooks.onAutoArrive(wp, live, dist);
-        }
-        if (wp.kind === "supercharger") {
-          lastArrivedWpId = wp.id;
-        }
-        break;
+    for (const hit of hits) {
+      if (typeof hooks.onAutoArrive === "function") {
+        hooks.onAutoArrive(hit.wp, live, hit.distMi, hit.reason);
+      }
+      if (!hit.wp.isCustom && hit.wp.kind === "supercharger") {
+        lastArrivedWpId = hit.wp.id;
       }
     }
 

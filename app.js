@@ -528,17 +528,24 @@ function countCompleted(ids) {
 }
 
 function getNextUncheckedWaypoint() {
+  const ordered = [];
   for (const tabId of ["outbound", "ski", "return"]) {
     const legs = ROUTE_LEGS[tabId] || [];
     for (const leg of legs) {
       for (const wp of leg.waypoints) {
-        if (!tripState.checks[wp.id]) {
-          return { ...wp, tabId };
-        }
+        if (wp.id === "wp-rio-grande-gorge" || wp.id === "wp-canyon-road") continue;
+        ordered.push({ ...wp, tabId });
       }
     }
   }
-  return null;
+  let lastCheckedIdx = -1;
+  for (let i = 0; i < ordered.length; i++) {
+    if (tripState.checks[ordered[i].id]) lastCheckedIdx = i;
+  }
+  for (let i = lastCheckedIdx + 1; i < ordered.length; i++) {
+    if (!tripState.checks[ordered[i].id]) return ordered[i];
+  }
+  return ordered.find((w) => !tripState.checks[w.id]) || null;
 }
 
 function renderNextStopBanner() {
@@ -1741,6 +1748,7 @@ bindEvents();
 initWeatherStrip();
 initTelemetry({
   getChecks: () => tripState.checks,
+  getCustomStops: () => tripState.customStops || [],
   getNextWaypoint: getNextUncheckedWaypoint,
   onStatus: (msg) => {
     const el = document.getElementById("tmStatusLine");
@@ -1756,20 +1764,25 @@ initTelemetry({
     renderNextStopBanner();
     renderLiveCarBar();
   },
-  onAutoArrive: (wp, sample) => {
+  onAutoArrive: (wp, sample, distMi, reason) => {
     tripState.checks[wp.id] = true;
-    if (!tripState.waypoints[wp.id]) tripState.waypoints[wp.id] = {};
-    const d = tripState.waypoints[wp.id];
-    if ((d.arrivalSoc === undefined || d.arrivalSoc === "") && typeof sample.soc === "number") {
-      d.arrivalSoc = sample.soc;
-    }
-    if (!d.notes) {
-      d.notes = `Auto-arrived ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} (${sample.source})`;
+    const tStr = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (!wp.isCustom) {
+      if (!tripState.waypoints[wp.id]) tripState.waypoints[wp.id] = {};
+      const d = tripState.waypoints[wp.id];
+      if ((d.arrivalSoc === undefined || d.arrivalSoc === "") && typeof sample.soc === "number") {
+        d.arrivalSoc = sample.soc;
+      }
+      if (!d.notes) {
+        const verb = reason === "departed" ? "Auto-departed" : "Auto-arrived";
+        d.notes = `${verb} ${tStr} (${sample.source})`;
+      }
     }
     commitChange();
     renderAll();
     launchConfetti({ intensity: "big" });
-    showToast(`Auto-checked: ${wp.name}${typeof sample.soc === "number" ? ` · ${sample.soc}%` : ""}`);
+    const prefix = reason === "departed" ? "Auto-departed" : "Auto-checked";
+    showToast(`${prefix}: ${wp.name}${typeof sample.soc === "number" ? ` · ${sample.soc}%` : ""}`);
   },
   onAutoDepart: (wpId, sample) => {
     if (!tripState.waypoints[wpId]) tripState.waypoints[wpId] = {};
