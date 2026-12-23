@@ -1593,7 +1593,7 @@ initTelemetry({
   },
   onTelemetry: (sample) => {
     if (!isOwner) return;
-    if (sample.atHome || typeof sample.lat !== "number" || typeof sample.lng !== "number") {
+    if (typeof sample.lat !== "number" || typeof sample.lng !== "number") {
       clearCarPosition();
     } else {
       updateCarPosition(sample.lat, sample.lng, sample);

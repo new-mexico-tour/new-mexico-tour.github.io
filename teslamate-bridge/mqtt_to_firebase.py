@@ -163,6 +163,9 @@ def _apply_home_mask(payload):
         h_lng = float(HOME_LNG)
     except ValueError:
         return
+    if HOME_MASK_MI <= 0:
+        payload["atHome"] = miles_between(lat, lng, h_lat, h_lng) <= 0.5
+        return
     if miles_between(lat, lng, h_lat, h_lng) <= HOME_MASK_MI:
         payload["atHome"] = True
         payload.pop("lat", None)

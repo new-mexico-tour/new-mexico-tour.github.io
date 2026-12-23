@@ -488,14 +488,16 @@ export function renderLiveCarBar() {
   host.classList.add("active");
   const next = hooks.getNextWaypoint ? hooks.getNextWaypoint() : null;
   let distTxt = "";
-  if (live.atHome) {
+  const hasCoords = typeof live.lat === "number" && typeof live.lng === "number";
+  if (live.atHome && !hasCoords) {
     distTxt = `<span class="lcb-chip is-home">🏠 Home · GPS hidden</span>`;
-  } else if (
-    next &&
-    typeof live.lat === "number" &&
-    typeof live.lng === "number" &&
-    typeof next.lat === "number"
-  ) {
+  } else if (live.atHome && hasCoords) {
+    const nextDist =
+      next && typeof next.lat === "number"
+        ? ` · <strong>${milesBetween(live.lat, live.lng, next.lat, next.lng).toFixed(1)} mi</strong> next`
+        : "";
+    distTxt = `<span class="lcb-chip is-home">🏠 Home${nextDist}</span>`;
+  } else if (next && hasCoords && typeof next.lat === "number") {
     const mi = milesBetween(live.lat, live.lng, next.lat, next.lng);
     distTxt = `<span class="lcb-chip"><strong>${mi.toFixed(1)} mi</strong> next</span>`;
   }
