@@ -2543,6 +2543,142 @@ a {
   gap: 5px;
 }
 
+/* --- HUD Destination Range Calculator & Map Limit Marker --- */
+.hud-range-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(34, 197, 94, 0.34);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hud-range-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hud-range-kicker {
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #86efac;
+}
+
+.hud-range-btns {
+  display: flex;
+  gap: 5px;
+}
+
+.hud-range-btn {
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 18, 24, 0.72);
+  color: #cbd5e1;
+  font-size: 0.66rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hud-range-btn.active {
+  border-color: rgba(34, 197, 94, 0.65);
+  background: rgba(34, 197, 94, 0.22);
+  color: #dcfce7;
+}
+
+.hud-range-select {
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: rgba(10, 12, 16, 0.9);
+  border: 1px solid var(--hairline-strong);
+  color: #f8fafc;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.hud-range-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.hud-range-cell {
+  padding: 6px 7px;
+  border-radius: 8px;
+  background: rgba(10, 12, 16, 0.72);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.hud-range-cell span {
+  font-size: 0.56rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.hud-range-cell strong {
+  font-size: 0.88rem;
+  color: #f8fafc;
+  white-space: nowrap;
+}
+
+.hud-range-cell small {
+  font-size: 0.6rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-range-cell.is-ok {
+  border-color: rgba(34, 197, 94, 0.5);
+  background: rgba(34, 197, 94, 0.14);
+}
+.hud-range-cell.is-ok strong {
+  color: #86efac;
+}
+
+.hud-range-cell.is-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+}
+.hud-range-cell.is-warn strong {
+  color: #fde68a;
+}
+
+.hud-range-cell.is-low {
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(239, 68, 68, 0.16);
+}
+.hud-range-cell.is-low strong {
+  color: #fca5a5;
+}
+
+.tpin-range-limit {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(15, 18, 24, 0.94);
+  border: 1.5px solid #22C55E;
+  color: #bbf7d0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
 .sec-chip {
   font-size: 0.68rem;
   font-weight: 600;

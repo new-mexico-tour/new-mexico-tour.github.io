@@ -24,11 +24,20 @@ let lastStatusText = "Waiting for owner sign-in…";
 let lastArrivedWpId = null;
 let prevChargingState = null;
 
+// Live Range Calculator + Map Mask state
+let selectedRangeDestId = "";
+let rangeOverlayEnabled = true;
+let rangeOverlayPinned = false;
+const rangeRouteCache = new Map();
+let rangeFetchKey = null;
+
 let hooks = {
   onTelemetry: null,
   onAutoArrive: null,
   onAutoDepart: null,
   onStatus: null,
+  onRangeOverlay: null,
+  onFitRange: null,
   getChecks: () => ({}),
   getCustomStops: () => [],
   getNextWaypoint: () => null,
@@ -122,6 +131,43 @@ export function initTelemetry(callbacks = {}) {
     if (e.target.closest("#lcbHudToggle")) {
       hudExpanded = !hudExpanded;
       renderLiveCarBar();
+      return;
+    }
+    if (e.target.closest("#hudRangeMaskToggle")) {
+      rangeOverlayEnabled = !rangeOverlayEnabled;
+      rangeOverlayPinned = rangeOverlayEnabled;
+      renderLiveCarBar();
+      return;
+    }
+    if (e.target.closest("#hudRangeFitBtn")) {
+      const dest = resolveRangeDestination();
+      if (dest && live && typeof live.lat === "number" && typeof live.lng === "number") {
+        if (!rangeOverlayEnabled) {
+          rangeOverlayEnabled = true;
+          rangeOverlayPinned = true;
+          renderLiveCarBar();
+        }
+        if (typeof hooks.onFitRange === "function") {
+          hooks.onFitRange(live.lat, live.lng, dest.lat, dest.lng);
+        }
+      }
+    }
+  });
+  document.addEventListener("change", (e) => {
+    if (e.target && e.target.id === "hudRangeDest") {
+      selectedRangeDestId = e.target.value;
+      renderLiveCarBar();
+      const dest = resolveRangeDestination();
+      if (
+        dest &&
+        rangeOverlayEnabled &&
+        live &&
+        typeof live.lat === "number" &&
+        typeof live.lng === "number" &&
+        typeof hooks.onFitRange === "function"
+      ) {
+        hooks.onFitRange(live.lat, live.lng, dest.lat, dest.lng);
+      }
     }
   });
   renderLiveCarBar();
@@ -169,8 +215,11 @@ export function setTelemetryOwnerMode(enabled) {
     lastPos = null;
     lastTeslaMateAt = 0;
     hudExpanded = false;
+    selectedRangeDestId = "";
+    rangeOverlayPinned = false;
     prevChargingState = null;
     lastArrivedWpId = null;
+    if (typeof hooks.onRangeOverlay === "function") hooks.onRangeOverlay(null);
     setStatus("Sample Mode — owner sign-in required for live telemetry");
     renderLiveCarBar();
     return;
@@ -596,6 +645,247 @@ export function handleFirebaseTelemetry(remote) {
   });
 }
 
+// --- Live Range & Arrival SoC Calculator (HUD) ---
+export function computeRangeEstimate({
+  soc,
+  outsideTempF = 55,
+  originElevFt = null,
+  destElevFt = null,
+  distanceMi = 0,
+}) {
+  const USABLE_KWH = 95;
+  const BASE_WH_MI = 355;
+  const tempF = typeof outsideTempF === "number" && Number.isFinite(outsideTempF) ? outsideTempF : 55;
+  const coldFactor = tempF < 50 ? 1 + Math.min(0.45, Math.max(0, 50 - tempF) * 0.011) : 1;
+  const whPerMi = BASE_WH_MI * coldFactor;
+
+  const elevDeltaFt =
+    typeof originElevFt === "number" && typeof destElevFt === "number"
+      ? destElevFt - originElevFt
+      : 0;
+  const elevKwh =
+    elevDeltaFt > 0 ? (elevDeltaFt / 1000) * 3.5 : (elevDeltaFt / 1000) * 2.2;
+
+  const usableKwhNow = Math.max(0, (Math.max(0, Math.min(100, Number(soc) || 0)) / 100) * USABLE_KWH);
+  const safeKwhNow = Math.max(0, ((Math.max(0, Math.min(100, Number(soc) || 0)) - 10) / 100) * USABLE_KWH);
+  const maxReachMi = Math.max(0, (usableKwhNow * 1000) / whPerMi);
+  const safeReachMi = Math.max(0, (safeKwhNow * 1000) / whPerMi);
+  const tripKwh = (Math.max(0, distanceMi) * whPerMi) / 1000 + elevKwh;
+  const arrivalSoc = Math.round(((usableKwhNow - tripKwh) / USABLE_KWH) * 100);
+  const needChargePct = arrivalSoc < 10 ? Math.min(100, Math.max(0, 10 - arrivalSoc)) : 0;
+
+  return {
+    whPerMi: Math.round(whPerMi),
+    maxReachMi: Math.round(maxReachMi),
+    safeReachMi: Math.round(safeReachMi),
+    arrivalSoc,
+    needChargePct,
+    elevDeltaFt: Math.round(elevDeltaFt),
+  };
+}
+
+function getRangeDestinations() {
+  const custom = typeof hooks.getCustomStops === "function" ? hooks.getCustomStops() || [] : [];
+  const groups = [];
+  if (custom.length) {
+    groups.push({
+      label: "Saved Detours",
+      items: custom
+        .filter((s) => typeof s.lat === "number" && typeof s.lng === "number")
+        .map((s) => ({
+          id: s.id,
+          name: `★ ${s.name}`,
+          lat: s.lat,
+          lng: s.lng,
+          elevFt: null,
+          isCustom: true,
+        })),
+    });
+  }
+  const legLabels = {
+    outbound: "Outbound",
+    ski: "Ski & Dunes",
+    return: "Return",
+  };
+  for (const tabId of ["outbound", "ski", "return"]) {
+    const items = [];
+    for (const leg of ROUTE_LEGS[tabId] || []) {
+      for (const wp of leg.waypoints) {
+        if (typeof wp.lat !== "number" || typeof wp.lng !== "number") continue;
+        items.push({
+          id: wp.id,
+          name: wp.name,
+          lat: wp.lat,
+          lng: wp.lng,
+          elevFt: typeof wp.elevFt === "number" ? wp.elevFt : null,
+          isCustom: false,
+        });
+      }
+    }
+    if (items.length) groups.push({ label: legLabels[tabId], items });
+  }
+  return { groups, flat: groups.flatMap((g) => g.items) };
+}
+
+function resolveRangeDestination() {
+  const { flat } = getRangeDestinations();
+  if (!flat.length) return null;
+  if (selectedRangeDestId) {
+    const match = flat.find((d) => d.id === selectedRangeDestId);
+    if (match) return match;
+  }
+  const next = hooks.getNextWaypoint ? hooks.getNextWaypoint() : null;
+  if (next) {
+    const match = flat.find((d) => d.id === next.id);
+    if (match) return match;
+  }
+  return flat[0];
+}
+
+function formatDurationMin(mins) {
+  const m = Math.max(0, Math.round(mins || 0));
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem ? `${h}h ${rem}m` : `${h}h`;
+}
+
+function fetchRangeRouteIfNeeded(cacheKey, oLat, oLng, dLat, dLng) {
+  if (rangeRouteCache.has(cacheKey) || rangeFetchKey === cacheKey) return;
+  rangeFetchKey = cacheKey;
+  const url = `https://router.project-osrm.org/route/v1/driving/${oLng.toFixed(5)},${oLat.toFixed(5)};${dLng.toFixed(5)},${dLat.toFixed(5)}?overview=full&geometries=geojson`;
+  fetch(url, { signal: AbortSignal.timeout(8000) })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      const route = data?.routes?.[0];
+      if (route?.geometry?.coordinates?.length) {
+        if (rangeRouteCache.size >= 25) {
+          const oldest = rangeRouteCache.keys().next().value;
+          if (oldest !== undefined) rangeRouteCache.delete(oldest);
+        }
+        rangeRouteCache.set(cacheKey, {
+          distMi: route.distance / 1609.344,
+          durMin: Math.max(1, Math.round(route.duration / 60)),
+          coords: route.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
+          exact: true,
+        });
+      }
+    })
+    .catch(() => {
+      // Keep fallback straight-line estimate silently if offline
+    })
+    .finally(() => {
+      if (rangeFetchKey === cacheKey) rangeFetchKey = null;
+      renderLiveCarBar();
+    });
+}
+
+function computeLiveRangePanel() {
+  const showOverlay = Boolean(ownerMode && rangeOverlayEnabled && (hudExpanded || rangeOverlayPinned));
+  if (!ownerMode || !live || typeof live.lat !== "number" || typeof live.lng !== "number" || typeof live.soc !== "number") {
+    if (typeof hooks.onRangeOverlay === "function") hooks.onRangeOverlay(null);
+    return "";
+  }
+  const { groups } = getRangeDestinations();
+  const dest = resolveRangeDestination();
+  if (!dest) {
+    if (typeof hooks.onRangeOverlay === "function") hooks.onRangeOverlay(null);
+    return "";
+  }
+  if (selectedRangeDestId !== dest.id) selectedRangeDestId = dest.id;
+
+  const cacheKey = `${live.lat.toFixed(2)},${live.lng.toFixed(2)}->${dest.id}`;
+  const cached = rangeRouteCache.get(cacheKey);
+  if (!cached && (hudExpanded || rangeOverlayPinned)) {
+    fetchRangeRouteIfNeeded(cacheKey, live.lat, live.lng, dest.lat, dest.lng);
+  }
+
+  const airMi = milesBetween(live.lat, live.lng, dest.lat, dest.lng);
+  const distMi = cached ? cached.distMi : airMi * 1.16;
+  const durMin = cached ? cached.durMin : Math.max(1, Math.round((distMi / 65) * 60));
+  const routeCoords = cached
+    ? cached.coords
+    : [
+        [live.lat, live.lng],
+        [dest.lat, dest.lng],
+      ];
+
+  const est = computeRangeEstimate({
+    soc: live.soc,
+    outsideTempF: live.outsideTempF,
+    originElevFt: live.elevationFt,
+    destElevFt: dest.elevFt,
+    distanceMi: distMi,
+  });
+
+  if (typeof hooks.onRangeOverlay === "function") {
+    hooks.onRangeOverlay({
+      enabled: showOverlay,
+      lat: live.lat,
+      lng: live.lng,
+      soc: live.soc,
+      safeReachMi: est.safeReachMi,
+      maxReachMi: est.maxReachMi,
+      whPerMi: est.whPerMi,
+      dest,
+      routeCoords,
+      distMi,
+      durMin,
+      arrivalSoc: est.arrivalSoc,
+    });
+  }
+
+  const optionsHtml = groups
+    .map(
+      (g) =>
+        `<optgroup label="${esc(g.label)}">${g.items
+          .map(
+            (item) =>
+              `<option value="${esc(item.id)}"${item.id === dest.id ? " selected" : ""}>${esc(item.name)}</option>`
+          )
+          .join("")}</optgroup>`
+    )
+    .join("");
+
+  const arrCls = est.arrivalSoc >= 15 ? "is-ok" : est.arrivalSoc >= 5 ? "is-warn" : "is-low";
+  const arrSub =
+    est.arrivalSoc >= 10
+      ? "≥10% reserve"
+      : est.arrivalSoc >= 0
+      ? `Need +${est.needChargePct}%`
+      : `Short ${Math.round(distMi - est.maxReachMi)} mi`;
+
+  return `
+    <div class="hud-range-box">
+      <div class="hud-range-top">
+        <span class="hud-range-kicker">DESTINATION RANGE</span>
+        <div class="hud-range-btns">
+          <button type="button" id="hudRangeMaskToggle" class="hud-range-btn${rangeOverlayEnabled ? " active" : ""}">${rangeOverlayEnabled ? "🟢 Map Mask" : "Map Mask"}</button>
+          <button type="button" id="hudRangeFitBtn" class="hud-range-btn" title="Zoom map to show range and destination">Fit</button>
+        </div>
+      </div>
+      <select id="hudRangeDest" class="hud-range-select" aria-label="Select destination for range calculation">${optionsHtml}</select>
+      <div class="hud-range-grid">
+        <div class="hud-range-cell">
+          <span>DISTANCE</span>
+          <strong>${distMi.toFixed(1)} mi</strong>
+          <small>~${formatDurationMin(durMin)}${cached?.exact ? " road" : " est"}</small>
+        </div>
+        <div class="hud-range-cell ${arrCls}">
+          <span>EST. ARRIVE</span>
+          <strong>${est.arrivalSoc}%</strong>
+          <small>${esc(arrSub)}</small>
+        </div>
+        <div class="hud-range-cell">
+          <span>CURRENT REACH</span>
+          <strong>${est.safeReachMi} mi</strong>
+          <small>${est.maxReachMi} max · ${est.whPerMi} Wh/mi</small>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 // --- Rich Live Car Bar + Expandable HUD Renderer ---
 function tpmsCell(label, psi) {
   const has = typeof psi === "number";
@@ -747,6 +1037,12 @@ export function renderLiveCarBar() {
 
   const badgeName = live.carName ? live.carName.toUpperCase() : live.source.toUpperCase();
   const hasAnyAlert = live.tpmsWarn || sentryWarn || live.windowsOpen || live.doorsOpen || live.frunkOpen || live.trunkOpen;
+  const rangePanelHtml = computeLiveRangePanel();
+
+  // Avoid collapsing the open destination dropdown during 2.5s live telemetry ticks
+  if (document.activeElement && document.activeElement.id === "hudRangeDest") {
+    return;
+  }
 
   host.innerHTML = `
     <div class="lcb-top">
@@ -771,6 +1067,7 @@ export function renderLiveCarBar() {
         ${tpmsCell("RR", live.tpmsRrPsi)}
       </div>
       <div class="sec-chips">${secChips}</div>
+      ${rangePanelHtml}
     </div>
   `;
 }

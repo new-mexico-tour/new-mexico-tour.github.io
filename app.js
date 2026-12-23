@@ -19,6 +19,9 @@ import {
   toggleHotels,
   updateCarPosition,
   clearCarPosition,
+  updateRangeOverlay,
+  clearRangeOverlay,
+  fitRangeView,
   enableAutoFollow,
   locateCar,
   invalidateSize,
@@ -336,6 +339,7 @@ async function applyAuthState(user) {
 
   detachFirebaseListeners();
   clearCarPosition();
+  clearRangeOverlay();
 
   if (isOwner) {
     enableAutoFollow();
@@ -1750,6 +1754,8 @@ initTelemetry({
   getChecks: () => tripState.checks,
   getCustomStops: () => tripState.customStops || [],
   getNextWaypoint: getNextUncheckedWaypoint,
+  onRangeOverlay: (data) => updateRangeOverlay(data),
+  onFitRange: (aLat, aLng, bLat, bLng) => fitRangeView(aLat, aLng, bLat, bLng),
   onStatus: (msg) => {
     const el = document.getElementById("tmStatusLine");
     if (el) el.textContent = msg;

@@ -31,6 +31,7 @@ let fallbackGroup = null;
 let hotelGroup = null;
 let customStopGroup = null;
 let detourGroup = null;
+let rangeGroup = null;
 let gpsMarker = null;
 let autoFollow = true;
 let hasCenteredOnCar = false;
@@ -806,6 +807,7 @@ export function initMap(containerId, { onSelect } = {}) {
   );
 
   darkLayer.addTo(map);
+  rangeGroup = L.layerGroup().addTo(map);
   routeGroup = L.layerGroup().addTo(map);
   avoidGroup = L.layerGroup().addTo(map);
   fallbackGroup = L.layerGroup().addTo(map);
@@ -1141,6 +1143,159 @@ export function updateCarPosition(lat, lng, info = {}) {
   updateDetourGuidance(lat, lng);
 }
 
+function splitRouteByDistance(coords, safeMi, maxMi) {
+  const greenCoords = [];
+  const amberCoords = [];
+  const redCoords = [];
+  let safePoint = null;
+  let maxPoint = null;
+  if (!Array.isArray(coords) || coords.length < 2) {
+    return { greenCoords, amberCoords, redCoords, safePoint, maxPoint };
+  }
+
+  let cum = 0;
+  const lerpPt = (a, b, frac) => [
+    a[0] + (b[0] - a[0]) * frac,
+    a[1] + (b[1] - a[1]) * frac,
+  ];
+  const pushUnique = (arr, pt) => {
+    const prev = arr[arr.length - 1];
+    if (!prev || prev[0] !== pt[0] || prev[1] !== pt[1]) arr.push(pt);
+  };
+
+  if (safeMi > 0) pushUnique(greenCoords, coords[0]);
+  else if (maxMi > 0) pushUnique(amberCoords, coords[0]);
+  else pushUnique(redCoords, coords[0]);
+
+  for (let i = 1; i < coords.length; i++) {
+    const a = coords[i - 1];
+    const b = coords[i];
+    const seg = haversineMi(a[0], a[1], b[0], b[1]);
+    const nextCum = cum + seg;
+
+    if (seg > 0 && !safePoint && cum < safeMi && nextCum >= safeMi) {
+      safePoint = lerpPt(a, b, (safeMi - cum) / seg);
+      pushUnique(greenCoords, safePoint);
+      pushUnique(amberCoords, safePoint);
+    }
+    if (seg > 0 && !maxPoint && cum < maxMi && nextCum >= maxMi) {
+      maxPoint = lerpPt(a, b, (maxMi - cum) / seg);
+      if (safeMi >= maxMi) pushUnique(greenCoords, maxPoint);
+      else pushUnique(amberCoords, maxPoint);
+      pushUnique(redCoords, maxPoint);
+    }
+
+    if (nextCum <= safeMi) pushUnique(greenCoords, b);
+    else if (nextCum <= maxMi) pushUnique(amberCoords, b);
+    else pushUnique(redCoords, b);
+
+    cum = nextCum;
+  }
+
+  return { greenCoords, amberCoords, redCoords, safePoint, maxPoint };
+}
+
+export function clearRangeOverlay() {
+  if (rangeGroup) rangeGroup.clearLayers();
+}
+
+export function updateRangeOverlay(data) {
+  if (!map || !window.L || !rangeGroup) return;
+  rangeGroup.clearLayers();
+  if (!data || !data.enabled || typeof data.lat !== "number" || typeof data.lng !== "number") return;
+
+  const L = window.L;
+  const MI_TO_M = 1609.344;
+  const ROAD_TO_AIR = 0.86;
+
+  // Translucent green range bubbles (outer 0% max, inner 10% safe reserve)
+  if (typeof data.maxReachMi === "number" && data.maxReachMi > 0) {
+    L.circle([data.lat, data.lng], {
+      radius: data.maxReachMi * ROAD_TO_AIR * MI_TO_M,
+      color: "#10B981",
+      weight: 1.5,
+      opacity: 0.7,
+      dashArray: "6 6",
+      fillColor: "#10B981",
+      fillOpacity: 0.08,
+      interactive: false,
+    }).addTo(rangeGroup);
+  }
+  if (typeof data.safeReachMi === "number" && data.safeReachMi > 0) {
+    L.circle([data.lat, data.lng], {
+      radius: data.safeReachMi * ROAD_TO_AIR * MI_TO_M,
+      color: "#22C55E",
+      weight: 2,
+      opacity: 0.85,
+      fillColor: "#22C55E",
+      fillOpacity: 0.13,
+      interactive: false,
+    }).addTo(rangeGroup);
+  }
+
+  // Color-coded route reach to the selected destination
+  if (Array.isArray(data.routeCoords) && data.routeCoords.length >= 2) {
+    const { greenCoords, amberCoords, redCoords, safePoint } = splitRouteByDistance(
+      data.routeCoords,
+      data.safeReachMi || 0,
+      data.maxReachMi || 0
+    );
+    if (greenCoords.length >= 2) {
+      L.polyline(greenCoords, {
+        color: "#22C55E",
+        weight: 5,
+        opacity: 0.94,
+        lineCap: "round",
+        lineJoin: "round",
+        interactive: false,
+      }).addTo(rangeGroup);
+    }
+    if (amberCoords.length >= 2) {
+      L.polyline(amberCoords, {
+        color: "#F59E0B",
+        weight: 5,
+        opacity: 0.94,
+        lineCap: "round",
+        lineJoin: "round",
+        interactive: false,
+      }).addTo(rangeGroup);
+    }
+    if (redCoords.length >= 2) {
+      L.polyline(redCoords, {
+        color: "#EF4444",
+        weight: 5,
+        opacity: 0.94,
+        dashArray: "8 8",
+        lineCap: "round",
+        lineJoin: "round",
+        interactive: false,
+      }).addTo(rangeGroup);
+    }
+    if (safePoint && data.distMi > (data.safeReachMi || 0)) {
+      L.marker(safePoint, {
+        icon: L.divIcon({
+          className: "tesla-div-icon",
+          html: `<div class="tpin tpin-range-limit">⚡ 10% left · ${Math.round(data.safeReachMi)} mi</div>`,
+          iconSize: [122, 24],
+          iconAnchor: [61, 12],
+        }),
+        interactive: false,
+        zIndexOffset: 800,
+      }).addTo(rangeGroup);
+    }
+  }
+}
+
+export function fitRangeView(lat, lng, destLat, destLng) {
+  if (!map || !window.L) return;
+  autoFollow = false;
+  const bounds = window.L.latLngBounds([
+    [lat, lng],
+    [destLat, destLng],
+  ]);
+  map.fitBounds(bounds, { padding: [54, 54], maxZoom: 11 });
+}
+
 export function clearCarPosition() {
   if (gpsMarker && map) {
     map.removeLayer(gpsMarker);
@@ -1148,6 +1303,7 @@ export function clearCarPosition() {
   gpsMarker = null;
   hasCenteredOnCar = false;
   clearDetourRoute();
+  clearRangeOverlay();
 }
 
 export function locateCar(onStatus) {
