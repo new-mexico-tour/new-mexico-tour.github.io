@@ -761,6 +761,7 @@ export function findZoneSuperchargers({
   const routeLimitMi = typeof distMi === "number" && distMi > 0 ? distMi + 5 : cum + 5;
 
   const candidates = [];
+  const fallbackCandidates = [];
   for (const sc of SUPERCHARGERS) {
     let bestPt = null;
     let offRouteAirMi = Infinity;
@@ -781,9 +782,23 @@ export function findZoneSuperchargers({
     if (estDriveMi > maxReachMi - maxReachBuffer) continue;
 
     const scArrivalSoc = Math.round(((usableKwhNow - (estDriveMi * whPerMi) / 1000) / USABLE_KWH) * 100);
+    const detourMi = Math.round(offRouteAirMi * 1.18 * 10) / 10;
+
+    if (scArrivalSoc > maxSoc && scArrivalSoc <= clampedSoc - 5) {
+      fallbackCandidates.push({
+        ...sc,
+        estDriveMi: Math.round(estDriveMi * 10) / 10,
+        detourMi,
+        arrivalSoc: scArrivalSoc,
+        routeMi: Math.round(bestPt.cumMi * 10) / 10,
+        inCoreBand: false,
+        _off: offRouteAirMi,
+      });
+      continue;
+    }
+
     if (scArrivalSoc < minSoc || scArrivalSoc > maxSoc) continue;
 
-    const detourMi = Math.round(offRouteAirMi * 1.18 * 10) / 10;
     const inCoreBand = scArrivalSoc >= 10 && scArrivalSoc <= 20;
     const score =
       offRouteAirMi * 2.5 -
@@ -800,6 +815,15 @@ export function findZoneSuperchargers({
       inCoreBand,
       _score: score,
     });
+  }
+
+  if (candidates.length === 0 && fallbackCandidates.length > 0) {
+    fallbackCandidates.sort((a, b) => {
+      if (a.arrivalSoc !== b.arrivalSoc) return a.arrivalSoc - b.arrivalSoc;
+      if (Math.abs(a._off - b._off) > 0.5) return a._off - b._off;
+      return (b.kw || 0) - (a.kw || 0);
+    });
+    return fallbackCandidates.slice(0, 4).map(({ _off, ...rest }) => rest);
   }
 
   candidates.sort((a, b) => {
@@ -1092,9 +1116,13 @@ function computeLiveRangePanel() {
     ? `<div class="hud-range-via">↪ Via ${viaStops.length} detour${viaStops.length > 1 ? "s" : ""}: ${esc(viaStops.map((s) => s.name).join(" → "))}</div>`
     : "";
 
+  const isZoneFallback = zoneChargers.length > 0 && !zoneChargers.some((c) => c.arrivalSoc <= 24);
+  const zoneScHead = isZoneFallback
+    ? `⚡ LAST REACHABLE CHARGERS (${zoneChargers.length} before 20% gap)`
+    : `⚡ 10–20% ZONE CHARGERS (${zoneChargers.length} in reach)`;
   const zoneScHtml = zoneChargers.length
     ? `<div class="hud-range-sc">
-        <div class="hud-range-sc-head">⚡ 10–20% ZONE CHARGERS (${zoneChargers.length} in reach)</div>
+        <div class="hud-range-sc-head">${zoneScHead}</div>
         <div class="hud-range-sc-list">
           ${zoneChargers
             .slice(0, 4)
