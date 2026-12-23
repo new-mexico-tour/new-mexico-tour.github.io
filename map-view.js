@@ -8,6 +8,7 @@ import {
   FALLBACK_ROUTE,
   HOTEL_GROUPS,
 } from "./trip-data.js";
+import { ROAD_ROUTES } from "./route-geometry.js";
 
 const LEG_COLORS = {
   outbound: "#3E6AE1", // Tesla Nav Blue
@@ -28,7 +29,13 @@ let markerGroup = null;
 let avoidGroup = null;
 let fallbackGroup = null;
 let hotelGroup = null;
+let detourGroup = null;
 let gpsMarker = null;
+let autoFollow = true;
+let hasCenteredOnCar = false;
+let lastDetourFetchAt = 0;
+let lastDetourPos = null;
+let detourAbort = null;
 
 let waypointMarkers = new Map();
 let hotelMarkers = new Map();
@@ -61,6 +68,9 @@ function getAllWaypoints() {
 }
 
 function getTabRouteCoords(tabId) {
+  if (Array.isArray(ROAD_ROUTES?.[tabId]) && ROAD_ROUTES[tabId].length >= 2) {
+    return ROAD_ROUTES[tabId];
+  }
   const legs = ROUTE_LEGS[tabId] || [];
   const coords = [];
   // Connect Sunday's green return line directly from Carlsbad hotel to Carlsbad Caverns
@@ -332,21 +342,22 @@ function renderRoutesAndMarkers() {
 
   // Optional Rio Grande Gorge Bridge north detour spur (Santa Fe -> Taos SC -> Bridge)
   if (isLoopView || currentTab === "ski") {
-    L.polyline(
-      [
-        [35.6226, -106.0345], // Santa Fe
-        [36.4072, -105.5731], // Taos Supercharger area
-        [36.4761, -105.7327], // Rio Grande Gorge Bridge
-      ],
-      {
-        color: "#a855f7",
-        weight: 3,
-        opacity: 0.85,
-        dashArray: "6 8",
-        lineCap: "round",
-        interactive: false,
-      }
-    ).addTo(routeGroup);
+    const spurCoords =
+      Array.isArray(ROAD_ROUTES?.rioGrandeSpur) && ROAD_ROUTES.rioGrandeSpur.length >= 2
+        ? ROAD_ROUTES.rioGrandeSpur
+        : [
+            [35.6226, -106.0345], // Santa Fe
+            [36.4072, -105.5731], // Taos Supercharger area
+            [36.4761, -105.7327], // Rio Grande Gorge Bridge
+          ];
+    L.polyline(spurCoords, {
+      color: "#a855f7",
+      weight: 3,
+      opacity: 0.85,
+      dashArray: "6 8",
+      lineCap: "round",
+      interactive: false,
+    }).addTo(routeGroup);
   }
 
   // Cloudcroft Summit marker (always subtle on Ski/Dunes or loop)
@@ -411,7 +422,11 @@ function renderRoutesAndMarkers() {
 
   // Always-visible Mexico border / US-54 S avoid warning overlay (southern NM / full loop)
   if (isLoopView || currentTab === "ski" || currentTab === "return") {
-    L.polyline(BORDER_AVOID_ZONES.polyline, {
+    const avoidCoords =
+      Array.isArray(ROAD_ROUTES?.borderAvoid) && ROAD_ROUTES.borderAvoid.length >= 2
+        ? ROAD_ROUTES.borderAvoid
+        : BORDER_AVOID_ZONES.polyline;
+    L.polyline(avoidCoords, {
       color: "#ef4444",
       weight: 3,
       opacity: 0.72,
@@ -447,7 +462,10 @@ function renderRoutesAndMarkers() {
 
   // Optional I-10 Weather Fallback route
   if (showFallback) {
-    const fbCoords = FALLBACK_ROUTE.stops.map((s) => [s.lat, s.lng]);
+    const fbCoords =
+      Array.isArray(ROAD_ROUTES?.fallbackI10) && ROAD_ROUTES.fallbackI10.length >= 2
+        ? ROAD_ROUTES.fallbackI10
+        : FALLBACK_ROUTE.stops.map((s) => [s.lat, s.lng]);
     L.polyline(fbCoords, {
       color: "#F59E0B",
       weight: 4,
@@ -644,8 +662,13 @@ export function initMap(containerId, { onSelect } = {}) {
   routeGroup = L.layerGroup().addTo(map);
   avoidGroup = L.layerGroup().addTo(map);
   fallbackGroup = L.layerGroup().addTo(map);
+  detourGroup = L.layerGroup().addTo(map);
   markerGroup = L.layerGroup().addTo(map);
   hotelGroup = L.layerGroup().addTo(map);
+
+  map.on("dragstart", () => {
+    autoFollow = false;
+  });
 
   renderRoutesAndMarkers();
   fitFullLoop();
@@ -755,35 +778,186 @@ export function toggleHotels() {
   return showHotels;
 }
 
+function haversineMi(lat1, lng1, lat2, lng2) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * 3958.8 * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+function findNearestRoutePoint(lat, lng) {
+  const keys = ["outbound", "ski", "return", "rioGrandeSpur"];
+  let bestDist = Infinity;
+  let bestPt = null;
+  for (const key of keys) {
+    const pts = ROAD_ROUTES?.[key];
+    if (!Array.isArray(pts)) continue;
+    for (let i = 0; i < pts.length; i++) {
+      const [pLat, pLng] = pts[i];
+      const d = haversineMi(lat, lng, pLat, pLng);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPt = [pLat, pLng];
+      }
+    }
+  }
+  return bestPt ? { distMi: bestDist, lat: bestPt[0], lng: bestPt[1] } : null;
+}
+
+function setDetourHud(text) {
+  const el = document.getElementById("detourHud");
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  el.textContent = text;
+  el.hidden = false;
+}
+
+function clearDetourRoute() {
+  if (detourAbort) {
+    detourAbort.abort();
+    detourAbort = null;
+  }
+  if (detourGroup) detourGroup.clearLayers();
+  lastDetourFetchAt = 0;
+  lastDetourPos = null;
+  setDetourHud("");
+}
+
+function drawDetourPolyline(coords) {
+  if (!detourGroup || !window.L || coords.length < 2) return;
+  detourGroup.clearLayers();
+  window.L.polyline(coords, {
+    color: "#0a0c10",
+    weight: 8,
+    opacity: 0.75,
+    lineCap: "round",
+    lineJoin: "round",
+    interactive: false,
+  }).addTo(detourGroup);
+  window.L.polyline(coords, {
+    color: "#F59E0B",
+    weight: 4.5,
+    opacity: 0.96,
+    dashArray: "10 8",
+    lineCap: "round",
+    lineJoin: "round",
+    interactive: false,
+  }).addTo(detourGroup);
+}
+
+async function updateDetourGuidance(lat, lng) {
+  const nearest = findNearestRoutePoint(lat, lng);
+  if (!nearest) return;
+  if (nearest.distMi <= 0.15) {
+    clearDetourRoute();
+    return;
+  }
+  if (nearest.distMi <= 0.25) return;
+
+  const now = Date.now();
+  const movedMi = lastDetourPos
+    ? haversineMi(lastDetourPos.lat, lastDetourPos.lng, lat, lng)
+    : Infinity;
+  if (now - lastDetourFetchAt < 20000 && movedMi < 0.15) return;
+
+  lastDetourFetchAt = now;
+  lastDetourPos = { lat, lng };
+  if (detourAbort) detourAbort.abort();
+  const ctrl = new AbortController();
+  detourAbort = ctrl;
+
+  const url = `https://router.project-osrm.org/route/v1/driving/${lng.toFixed(5)},${lat.toFixed(5)};${nearest.lng.toFixed(5)},${nearest.lat.toFixed(5)}?overview=full&geometries=geojson`;
+  try {
+    const resp = await fetch(url, { signal: ctrl.signal });
+    if (!resp.ok) throw new Error(`OSRM ${resp.status}`);
+    const data = await resp.json();
+    const route = data?.routes?.[0];
+    if (!route?.geometry?.coordinates?.length) throw new Error("Empty route");
+    const coords = route.geometry.coordinates.map(([pLng, pLat]) => [pLat, pLng]);
+    if (detourAbort !== ctrl) return;
+    drawDetourPolyline(coords);
+    const distMi = route.distance / 1609.344;
+    const minEta = Math.max(1, Math.round(route.duration / 60));
+    setDetourHud(`↪ Detour · ${distMi.toFixed(1)} mi (${minEta} min) back to route`);
+  } catch (err) {
+    if (err?.name === "AbortError" || detourAbort !== ctrl) return;
+    // Offline fallback: draw direct dashed amber guide back to nearest route point
+    drawDetourPolyline([
+      [lat, lng],
+      [nearest.lat, nearest.lng],
+    ]);
+    setDetourHud(`↪ Detour · ${nearest.distMi.toFixed(1)} mi back to route`);
+  }
+}
+
+function buildTeslaArrowHtml(heading) {
+  const deg = Number.isFinite(heading) ? heading : 0;
+  return `<div class="tpin-tesla-arrow" style="transform: rotate(${deg}deg);" aria-label="Live vehicle position">
+    <svg width="36" height="36" viewBox="0 0 36 36" fill="none">
+      <path d="M18 3 L31 30 L18 24.5 L5 30 Z" fill="#E82127" stroke="#FFFFFF" stroke-width="2.8" stroke-linejoin="round"/>
+    </svg>
+  </div>`;
+}
+
+export function enableAutoFollow() {
+  autoFollow = true;
+}
+
 export function updateCarPosition(lat, lng, info = {}) {
   if (!map || !window.L || typeof lat !== "number" || typeof lng !== "number") return;
+  const heading = typeof info.heading === "number" && Number.isFinite(info.heading) ? info.heading : 0;
   const popupHtml = `
     <div class="tpop">
-      <div class="tpop-title">${esc(info.source || "Live Vehicle")}</div>
+      <div class="tpop-title">${esc(info.carName || info.source || "Live Vehicle")}</div>
       <div class="tpop-pills">
         ${typeof info.soc === "number" ? `<span class="tpop-pill tpop-soc">${info.soc}% SoC</span>` : ""}
+        ${typeof info.speedMph === "number" ? `<span class="tpop-pill">${info.speedMph} mph</span>` : ""}
         ${info.chargerPower > 0 ? `<span class="tpop-pill tpop-power">⚡ ${info.chargerPower} kW</span>` : ""}
         ${info.state ? `<span class="tpop-pill">${esc(info.state)}</span>` : ""}
       </div>
       <div class="tpop-notes">${lat.toFixed(4)}, ${lng.toFixed(4)}${typeof info.outsideTempF === "number" ? ` · ${info.outsideTempF}°F` : ""}</div>
     </div>
   `;
-  if (!gpsMarker) {
+  if (!gpsMarker || !gpsMarker._isTeslaArrow) {
+    if (gpsMarker) map.removeLayer(gpsMarker);
     gpsMarker = window.L.marker([lat, lng], {
       icon: window.L.divIcon({
         className: "tesla-div-icon",
-        html: `<div class="tpin-gps"><span class="tpin-gps-pulse"></span><span class="tpin-gps-dot"></span></div>`,
-        iconSize: [24, 24],
-        iconAnchor: [12, 12],
+        html: buildTeslaArrowHtml(heading),
+        iconSize: [36, 36],
+        iconAnchor: [18, 18],
       }),
       zIndexOffset: 1000,
     })
       .bindPopup(popupHtml, { className: "tesla-popup" })
       .addTo(map);
+    gpsMarker._isTeslaArrow = true;
   } else {
     gpsMarker.setLatLng([lat, lng]);
     gpsMarker.setPopupContent(popupHtml);
+    const arrowEl = gpsMarker.getElement()?.querySelector(".tpin-tesla-arrow");
+    if (arrowEl) {
+      arrowEl.style.transform = `rotate(${heading}deg)`;
+    }
   }
+
+  if (autoFollow) {
+    if (!hasCenteredOnCar) {
+      hasCenteredOnCar = true;
+      map.setView([lat, lng], Math.max(map.getZoom(), 11), { animate: true });
+    } else {
+      map.panTo([lat, lng], { animate: true, duration: 0.6 });
+    }
+  }
+
+  updateDetourGuidance(lat, lng);
 }
 
 export function clearCarPosition() {
@@ -791,6 +965,8 @@ export function clearCarPosition() {
     map.removeLayer(gpsMarker);
   }
   gpsMarker = null;
+  hasCenteredOnCar = false;
+  clearDetourRoute();
 }
 
 export function locateCar(onStatus) {

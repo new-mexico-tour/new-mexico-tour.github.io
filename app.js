@@ -18,13 +18,13 @@ import {
   toggleHotels,
   updateCarPosition,
   clearCarPosition,
+  enableAutoFollow,
   locateCar,
   invalidateSize,
 } from "./map-view.js";
 import {
   initTelemetry,
   setTelemetryOwnerMode,
-  toggleGpsAutoTrack,
   getTelemetryConfig,
   saveTelemetryConfig,
   getTelemetryStatus,
@@ -319,9 +319,9 @@ async function applyAuthState(user) {
 
   detachFirebaseListeners();
   clearCarPosition();
-  syncAutoTrackBtn(false);
 
   if (isOwner) {
+    enableAutoFollow();
     ownerProfile = null;
     tripId = loadSavedTripId();
     tripState = loadLocalState(tripId);
@@ -1363,14 +1363,16 @@ function bindEvents() {
   });
 
   document.getElementById("locateMeBtn")?.addEventListener("click", () => {
-    locateCar((msg) => showToast(msg));
-  });
-
-  document.getElementById("autoTrackBtn").addEventListener("click", () => {
-    const active = toggleGpsAutoTrack((msg) => showToast(msg), syncAutoTrackBtn);
-    if (!active && !isOwner) {
-      clearCarPosition();
+    if (isOwner) {
+      const liveNow = getLiveTelemetry();
+      if (liveNow && typeof liveNow.lat === "number" && typeof liveNow.lng === "number") {
+        enableAutoFollow();
+        updateCarPosition(liveNow.lat, liveNow.lng, liveNow);
+        showToast("Following live vehicle");
+        return;
+      }
     }
+    locateCar((msg) => showToast(msg));
   });
 
   // Mobile map expand / collapse
@@ -1545,13 +1547,6 @@ function bindEvents() {
   window.addEventListener("resize", () => invalidateSize());
 }
 
-function syncAutoTrackBtn(active) {
-  const btn = document.getElementById("autoTrackBtn");
-  if (!btn) return;
-  btn.classList.toggle("active", Boolean(active));
-  btn.textContent = active ? "● Tracking" : "● Auto-Track";
-}
-
 function setMobileMapState(state) {
   mobileMapState = state;
   const pane = document.getElementById("mapPane");
@@ -1597,7 +1592,7 @@ initTelemetry({
     if (el) el.textContent = msg;
   },
   onTelemetry: (sample) => {
-    if (!isOwner && sample.source !== "GPS") return;
+    if (!isOwner) return;
     if (sample.atHome || typeof sample.lat !== "number" || typeof sample.lng !== "number") {
       clearCarPosition();
     } else {

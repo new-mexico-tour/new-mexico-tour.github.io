@@ -18,6 +18,8 @@ let live = null;
 let ownerMode = false;
 let hudExpanded = false;
 let gpsWatchId = null;
+let lastPos = null;
+let lastTeslaMateAt = 0;
 let lastStatusText = "Waiting for owner sign-in…";
 let lastArrivedWpId = null;
 let prevChargingState = null;
@@ -49,6 +51,17 @@ export function milesBetween(lat1, lng1, lat2, lng2) {
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+export function bearingBetween(lat1, lng1, lat2, lng2) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const toDeg = (r) => (r * 180) / Math.PI;
+  const dLng = toRad(lng2 - lng1);
+  const p1 = toRad(lat1);
+  const p2 = toRad(lat2);
+  const y = Math.sin(dLng) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dLng);
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
 }
 
 export function loadTelemetryConfig() {
@@ -113,15 +126,47 @@ export function initTelemetry(callbacks = {}) {
   renderLiveCarBar();
 }
 
+function startOwnerGpsWatch() {
+  if (gpsWatchId !== null || !navigator.geolocation || !ownerMode) return;
+  gpsWatchId = navigator.geolocation.watchPosition(
+    (pos) => {
+      if (!ownerMode) return;
+      // Keep TeslaMate primary whenever it reported a fresh GPS position within 15s
+      if (Date.now() - lastTeslaMateAt < 15000) return;
+      const { latitude, longitude, speed, heading } = pos.coords;
+      const speedMph = typeof speed === "number" && speed >= 0 ? speed * 2.23694 : null;
+      processSample({
+        source: "GPS",
+        lat: latitude,
+        lng: longitude,
+        heading: numOrNull(heading),
+        speedMph,
+        updatedAt: Date.now(),
+      });
+    },
+    () => {
+      // Silently stop browser GPS watch if denied; TeslaMate Firebase RTDB still works
+      stopOwnerGpsWatch();
+    },
+    { enableHighAccuracy: true, maximumAge: 2000, timeout: 15000 }
+  );
+}
+
+function stopOwnerGpsWatch() {
+  if (gpsWatchId !== null && navigator.geolocation) {
+    navigator.geolocation.clearWatch(gpsWatchId);
+  }
+  gpsWatchId = null;
+}
+
 export function setTelemetryOwnerMode(enabled) {
   ownerMode = Boolean(enabled);
   if (!ownerMode) {
     stopTeslaMate();
-    if (gpsWatchId !== null && navigator.geolocation) {
-      navigator.geolocation.clearWatch(gpsWatchId);
-      gpsWatchId = null;
-    }
+    stopOwnerGpsWatch();
     live = null;
+    lastPos = null;
+    lastTeslaMateAt = 0;
     hudExpanded = false;
     prevChargingState = null;
     lastArrivedWpId = null;
@@ -130,9 +175,13 @@ export function setTelemetryOwnerMode(enabled) {
     return;
   }
   live = null;
+  lastPos = null;
+  lastTeslaMateAt = 0;
   hudExpanded = false;
   renderLiveCarBar();
   startTeslaMate();
+  // Auto-track ON by default for logged-in owner
+  startOwnerGpsWatch();
 }
 
 function getAllRouteWaypoints() {
@@ -155,18 +204,34 @@ function numOrNull(v) {
 
 function processSample(sample) {
   if (!sample || typeof sample !== "object") return;
-  if (!ownerMode && sample.source !== "GPS") return;
+  if (!ownerMode) return;
   const now = Date.now();
   const maskedAtHome =
     sample.atHome === true &&
     numOrNull(sample.lat) === null &&
     numOrNull(sample.lng) === null;
+  const nextLat = maskedAtHome ? null : numOrNull(sample.lat) ?? live?.lat ?? null;
+  const nextLng = maskedAtHome ? null : numOrNull(sample.lng) ?? live?.lng ?? null;
+  if (sample.source === "TeslaMate" && !maskedAtHome && numOrNull(sample.lat) !== null && numOrNull(sample.lng) !== null) {
+    lastTeslaMateAt = now;
+  }
+  let nextHeading = numOrNull(sample.heading);
+  if (nextHeading === null && nextLat !== null && nextLng !== null && lastPos) {
+    if (milesBetween(lastPos.lat, lastPos.lng, nextLat, nextLng) >= 0.01) {
+      nextHeading = bearingBetween(lastPos.lat, lastPos.lng, nextLat, nextLng);
+    }
+  }
+  if (nextHeading === null) nextHeading = live?.heading ?? 0;
+  if (nextLat !== null && nextLng !== null) {
+    lastPos = { lat: nextLat, lng: nextLng };
+  }
   live = {
     source: sample.source || "TeslaMate",
     carName: sample.carName || live?.carName || null,
     atHome: sample.atHome !== undefined ? Boolean(sample.atHome) : Boolean(live?.atHome),
-    lat: maskedAtHome ? null : numOrNull(sample.lat) ?? live?.lat ?? null,
-    lng: maskedAtHome ? null : numOrNull(sample.lng) ?? live?.lng ?? null,
+    lat: nextLat,
+    lng: nextLng,
+    heading: ((Math.round(nextHeading) % 360) + 360) % 360,
     soc: numOrNull(sample.soc) !== null ? Math.round(sample.soc) : live?.soc ?? null,
     rangeMi:
       numOrNull(sample.rangeMi) !== null

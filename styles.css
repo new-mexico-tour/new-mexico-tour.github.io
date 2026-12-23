@@ -2115,12 +2115,43 @@ a {
   word-break: break-all;
 }
 
-/* --- Live Telemetry Bar & TeslaMate Settings --- */
-#autoTrackBtn.active {
-  background: rgba(16, 185, 129, 0.25);
-  border-color: var(--emerald);
-  color: #a7f3d0;
-  box-shadow: 0 0 12px rgba(16, 185, 129, 0.35);
+/* --- Live Telemetry Bar, Tesla Red Arrow & Detour HUD --- */
+.tpin-tesla-arrow {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  transform-origin: center center;
+  transition: transform 0.35s ease;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.72));
+}
+
+.detour-hud {
+  position: absolute;
+  left: 14px;
+  bottom: 148px;
+  z-index: 620;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(15, 18, 24, 0.92);
+  border: 1.5px solid #F59E0B;
+  color: #FDE68A;
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+@media (max-width: 960px) {
+  .detour-hud {
+    left: 10px;
+    bottom: 92px;
+    font-size: 0.74rem;
+    padding: 6px 11px;
+  }
 }
 
 .live-car-bar {

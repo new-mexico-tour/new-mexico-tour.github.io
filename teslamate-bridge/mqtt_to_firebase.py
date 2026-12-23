@@ -36,6 +36,7 @@ HOME_LNG = os.getenv("HOME_LNG", "").strip()
 HOME_MASK_MI = float(os.getenv("HOME_MASK_MI", "0.5") or "0.5")
 TRIP_ID = os.getenv("TRIP_ID", "my-ev-trip")
 PUSH_INTERVAL = float(os.getenv("PUSH_INTERVAL", "10"))
+DRIVE_PUSH_INTERVAL = float(os.getenv("DRIVE_PUSH_INTERVAL", "2.5"))
 
 BAR_TO_PSI = 14.5038
 KM_TO_MI = 0.621371
@@ -205,7 +206,9 @@ def load_existing_stats():
 def push_snapshot(force=False):
     global dirty, last_push
     now = time.time()
-    if not force and (not dirty or (now - last_push) < PUSH_INTERVAL):
+    is_driving = state.get("state") == "driving" or float(state.get("speedMph") or 0) > 0.5
+    interval = DRIVE_PUSH_INTERVAL if is_driving else PUSH_INTERVAL
+    if not force and (not dirty or (now - last_push) < interval):
         return
     token = ensure_auth_token()
     if not token:
@@ -405,7 +408,7 @@ def main():
     print(f"[bridge] Pushing rich telemetry -> {TARGET_URL}", flush=True)
     while True:
         push_snapshot()
-        time.sleep(2)
+        time.sleep(1)
 
 
 if __name__ == "__main__":

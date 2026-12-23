@@ -79,8 +79,7 @@
           <button id="baseLayerBtn" class="hud-btn" type="button">Satellite</button>
           <button id="fallbackBtn" class="hud-btn" type="button">Alt: I-10 (Border)</button>
           <button id="hotelsLayerBtn" class="hud-btn" type="button">Hotels</button>
-          <button id="locateMeBtn" class="hud-btn" type="button" title="Center map on your current browser GPS location">📍 Locate</button>
-          <button id="autoTrackBtn" class="hud-btn" type="button" title="Toggle live browser GPS auto-tracking &amp; checkpoint auto-checkoff">● Auto-Track</button>
+          <button id="locateMeBtn" class="hud-btn" type="button" title="Center map on your current location">📍 Locate</button>
         </div>
 
         <!-- Legend Pill -->
@@ -91,6 +90,9 @@
           <span><i class="lg-dot" style="background:#E82127"></i>SC</span>
           <span><i class="lg-dot" style="background:#7f1d1d;border:1.5px solid #ef4444"></i>Avoid</span>
         </div>
+
+        <!-- Live Detour Banner -->
+        <div id="detourHud" class="detour-hud" hidden></div>
 
         <!-- Elevation Profile HUD -->
         <div id="elevationHud" class="elevation-hud"></div>
